@@ -23,7 +23,7 @@ Go SDK for the IDaaS (Identity as a Service) AKless Adapter — obtain STS tempo
 
 - Go >= 1.18
 - Dependencies:
-  - idaas-go-core-sdk >= 0.1.0-beta.1
+  - idaas-go-core-sdk >= 0.1.0-beta.2
 
 ## Installation
 
@@ -70,7 +70,6 @@ The simplest way to use this SDK is through the factory functions:
 package main
 
 import (
-	"fmt"
 	"log"
 
 	"github.com/cloud-idaas/idaas-go-akless-tencent-adapter/pam"
@@ -91,15 +90,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	cred, err := provider.GetCredentials()
-	if err != nil {
+	if _, err := provider.GetCredentials(); err != nil {
 		log.Fatal(err)
 	}
 
-	// 3. Use the TencentCloud temporary credential
-	fmt.Println(cred.SecretId)
-	fmt.Println(cred.SecretKey)
-	fmt.Println(cred.Token)
+	log.Println("Credentials acquired successfully")
 }
 ```
 
@@ -170,8 +165,7 @@ func describeConfigSource() string {
 // 为什么这样写：common.NewTokenCredential 返回的是"取一次就固定"的值对象，腾讯云 SDK
 // 不会回调本适配器刷新它；而它的字段在签名时被 SDK 无锁读取，后台 goroutine 直接改字段
 // 会与在飞请求构成数据竞争。客户端构造很轻，**到期后重建客户端**是 race-free 的姿势。
-// COS 侧不同：cos.AuthorizationTransport.SetCredential 自带读写锁，可原地轮换，
-// 见 samples/list-cos-buckets。
+// COS 示例在每次签名前向提供者获取当前凭证，见 samples/list-cos-buckets。
 func newClient(provider *pam.IDaaSPamTencentCloudCredentialsProvider) (*cls.Client, error) {
 	cred, err := provider.GetCredentials()
 	if err != nil {
@@ -271,7 +265,6 @@ import (
 
 const (
 	credentialTimeout = 30 * time.Second
-	rotateInterval    = 5 * time.Minute
 )
 
 // roleArn / region 的读取姿势与 list-cls-topics 一致：环境变量优先，未设置地域则默认 ap-guangzhou。
@@ -299,20 +292,6 @@ func describeConfigSource() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".cloud_idaas/client-config.json") + "（默认路径，未设 CLOUD_IDAAS_CONFIG_PATH）"
-}
-
-// refreshTransport 把适配器当前凭证写入 COS 传输层。
-//
-// cos.AuthorizationTransport 用读写锁保护凭证字段（SetCredential/GetCredential），
-// 因此可以在后台 goroutine 里原地轮换，无需重建 client。适配器自带缓存，
-// GetCredentials 命中缓存时不发网络请求，周期调用很轻。
-func refreshTransport(ctx context.Context, provider *pam.IDaaSPamTencentCloudCredentialsProvider, transport *cos.AuthorizationTransport) error {
-	cred, err := provider.GetCredentialsWithContext(ctx)
-	if err != nil {
-		return err
-	}
-	transport.SetCredential(cred.SecretId, cred.SecretKey, cred.Token)
-	return nil
 }
 
 func main() {
@@ -352,29 +331,8 @@ func main() {
 	// 4. Use TencentCloud credential to create TencentCloud client
 	u, _ := url.Parse(fmt.Sprintf("https://cos.%s.myqcloud.com", region()))
 	b := &cos.BaseURL{BucketURL: u}
-	transport := &cos.AuthorizationTransport{}
+	transport := &credentialTransport{provider: provider}
 	client := cos.NewClient(b, &http.Client{Transport: transport})
-
-	transport.SetCredential(cred.SecretId, cred.SecretKey, cred.Token)
-
-	// 长跑进程：后台按固定周期把适配器凭证同步进 transport（适配器会在 2/3 寿命点预取、
-	// 4/5 寿命点同步刷新，这里只需保证 transport 跟得上）。一次性 CLI 可删掉这段。
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		ticker := time.NewTicker(rotateInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				if err := refreshTransport(context.Background(), provider, transport); err != nil {
-					log.Printf("后台轮换 COS 凭证失败（不致命，下次会重试）：%v", err)
-				}
-			case <-stop:
-				return
-			}
-		}
-	}()
 
 	log.Printf("[4/4] 调用 COS Service.Get 列举 bucket（endpoint=%s）...", u)
 	result, _, err := client.Service.Get(context.Background())
@@ -394,6 +352,30 @@ func firstN(s string, n int) string {
 	}
 	return s[:n]
 }
+
+// credentialTransport obtains one credential snapshot for each signed request.
+// Fresh credentials come from the provider cache; expired credentials fail before signing.
+type credentialTransport struct {
+	provider  *pam.IDaaSPamTencentCloudCredentialsProvider
+	transport http.RoundTripper
+}
+
+func (t *credentialTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	credential, err := t.provider.GetCredentialsWithContext(request.Context())
+	if err != nil {
+		return nil, err
+	}
+	transport := t.transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	// Each request owns its signing tuple; concurrent requests share only the connection pool.
+	signer := &cos.AuthorizationTransport{
+		SecretID: credential.SecretId, SecretKey: credential.SecretKey,
+		SessionToken: credential.Token, Transport: transport,
+	}
+	return signer.RoundTrip(request)
+}
 ```
 
 ### Running The Samples
@@ -409,7 +391,7 @@ export TENCENT_CLOUD_ROLE_ARN='qcs::cam::uin/<uin>:roleName/<role>'
 export TENCENT_CLOUD_REGION=ap-guangzhou              # optional
 
 go run ./samples/list-cls-topics     # CLS DescribeTopics
-go run ./samples/list-cos-buckets    # COS Service.Get (list buckets) + background rotation
+go run ./samples/list-cos-buckets    # COS Service.Get (list buckets) + credentials fetched before each signature
 ```
 
 Both samples log a `[1/4]…[4/4]` progress line per stage, so a run that looks "stuck" names
@@ -449,6 +431,14 @@ provider, err := pam.NewIDaaSPamTencentCloudCredentialsProvider(
 | `WithStaleValueBehavior` | `REFRESH` | `BLOCK` / `ALLOW` / `REFRESH`; empty normalizes to `REFRESH`, anything else is rejected (`InvalidStaleValueBehavior`) |
 | `WithHttpClient` | core SDK default client | Inject your own client for proxies, mTLS, custom TLS or trace propagation. Once injected, the adapter no longer builds a client: timeouts, TLS and trace are entirely the host client's responsibility |
 
+### User-Agent
+
+Requests made by this adapter to IDaaS PAM include `idaas-go-core-sdk/<core-version>` and `idaas-go-akless-tencent-adapter/<adapter-version>`. Each version comes from its own module build metadata, or an explicit `-ldflags -X` stamp; local source replacements use `0.0.0-dev`.
+
+The convenience factory inherits Core's hostname switch/alias, application name/version, and deployment label. Advanced constructors accept `WithUserAgentConfiguration(*config.HttpConfiguration)` from the Core config package; this option affects only User-Agent metadata. Existing timeout and TLS options retain their meanings. The header is validated and frozen during construction, including when a custom HTTP client is used.
+
+These are direct PAM REST calls, so they do not add an unused `idaas-go-pam-client-sdk` identifier. Core's own Token requests retain the Core identifier; cloud service SDKs continue to control their own request headers.
+
 ### Configuration Scope
 
 Not every core SDK config key affects this adapter — the table below states exactly what does:
@@ -456,6 +446,7 @@ Not every core SDK config key affects this adapter — the table below states ex
 | Core SDK config | Affects adapter PAM calls? | How to control it |
 |-----------------|----------------------------|-------------------|
 | `httpConfiguration.connectTimeout` / `readTimeout` | **Yes** via `GetTencentCloudCredentialsProvider` | Or override per-provider with `WithConnectTimeout` / `WithReadTimeout` |
+| `httpConfiguration.userAgent*` | **Yes** via `GetTencentCloudCredentialsProvider` | Or use `WithUserAgentConfiguration`; metadata is validated and frozen during construction |
 | `httpConfiguration.unsafeIgnoreSslCert` | **Yes** via `GetTencentCloudCredentialsProvider` only | The adapter exposes **no** option to disable certificate verification. If you really need it, inject your own client through `WithHttpClient` and own that decision |
 | `staleValueBehavior` | **No** — core SDK beta.1 has no package-level getter for it | Use `WithStaleValueBehavior`. Note the adapter refuses to return an expired credential even under `ALLOW` (see below) |
 | `factory.WithTracePropagator` | **No** (no getter either) | Inject a client built with `sdkhttp.NewDefaultHttpClient(...).WithTracePropagator(p)` via `WithHttpClient` |
@@ -463,7 +454,7 @@ Not every core SDK config key affects this adapter — the table below states ex
 Behavioural invariants that hold regardless of the settings above:
 
 - **An expired credential is never handed out.** If a refresh fails while the cached credential is genuinely expired, the call fails fast with `CredentialExpired` instead of returning stale material that would surface downstream as an opaque 403.
-- **Cold-start bursts fan out.** The core SDK reads its cache outside the lock and registers the refresh leader inside it, so the two steps are not atomic: with 16 concurrent first-fetches the adapter measured up to 7 PAM calls (theoretical upper bound = concurrency). It is a one-time amplification at cold start, and every caller still receives the same valid credential. Steady-state concurrent reads issue **zero** PAM calls (covered by tests), so never build a rate-limit or assertion on "exactly 1 call per N concurrent requests".
+- **Reuse providers across requests.** Concurrent cold-start calls can issue multiple PAM requests; the adapter does not guarantee exactly one upstream request per burst. Fresh cached credentials are reused without a PAM call.
 
 ## API Reference
 
@@ -471,7 +462,7 @@ Behavioural invariants that hold regardless of the settings above:
 
 | Function | Return Type | Description |
 |----------|-------------|-------------|
-| `GetTencentCloudCredentialsProvider(roleArn)` | `*IDaaSPamTencentCloudCredentialsProvider` | Create a Tencent Cloud credentials provider |
+| `GetTencentCloudCredentialsProvider(roleArn)` | `(*IDaaSPamTencentCloudCredentialsProvider, error)` | Create a Tencent Cloud credentials provider |
 
 ### Credential Provider Methods
 
@@ -497,6 +488,8 @@ Behavioural invariants that hold regardless of the settings above:
 
 ### Error Codes
 
+PAM non-2xx responses use Core `ClientError` (below 500) or `ServerError` (500 and above), retaining the service error code and request ID. Error messages include the HTTP status, never the response body.
+
 | Code | Meaning | Retry guidance |
 |------|---------|----------------|
 | `InvalidParameter` | A required option is missing/blank | No — fix the configuration |
@@ -504,7 +497,7 @@ Behavioural invariants that hold regardless of the settings above:
 | `InvalidStaleValueBehavior` | `staleValueBehavior` outside `BLOCK` / `ALLOW` / `REFRESH` | No — fix the value |
 | `OidcTokenError` | Could not obtain the OIDC token from the core SDK | Yes — check core SDK credentials/config and endpoint reachability |
 | `HttpError` | Transport-level failure calling PAM | Yes — back off; the adapter also degrades to a cached credential when one is still valid |
-| `PamApiError` | PAM returned a non-2xx response (status and truncated body included) | Depends on status |
+| `PamApiError` | Fallback code when a PAM non-2xx response has no service error code | Depends on status |
 | `ParseError` | PAM response missing/malformed fields | No — usually a contract or server-side issue |
 | `CredentialExpired` | Cached credential is genuinely expired and refresh is unavailable | Yes after PAM recovers — the adapter refuses to hand out expired credentials |
 

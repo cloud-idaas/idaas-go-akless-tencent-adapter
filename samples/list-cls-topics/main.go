@@ -56,8 +56,7 @@ func describeConfigSource() string {
 // 为什么这样写：common.NewTokenCredential 返回的是"取一次就固定"的值对象，腾讯云 SDK
 // 不会回调本适配器刷新它；而它的字段在签名时被 SDK 无锁读取，后台 goroutine 直接改字段
 // 会与在飞请求构成数据竞争。客户端构造很轻，**到期后重建客户端**是 race-free 的姿势。
-// COS 侧不同：cos.AuthorizationTransport.SetCredential 自带读写锁，可原地轮换，
-// 见 samples/list-cos-buckets。
+// COS 示例在每次签名前向提供者获取当前凭证，见 samples/list-cos-buckets。
 func newClient(provider *pam.IDaaSPamTencentCloudCredentialsProvider) (*cls.Client, error) {
 	cred, err := provider.GetCredentials()
 	if err != nil {

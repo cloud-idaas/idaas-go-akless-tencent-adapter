@@ -7,13 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.0-beta.2] - 2026-10-27
+### Fixed
+
+- Fetch current provider credentials before each COS signature instead of synchronizing a static tuple every five minutes; add rotation and concurrency regression tests.
+- Preserve typed PAM errors, service codes and request IDs without including response contents in errors.
+- Correct date-parser and request-capture comments, and test sample transports in CI.
+- Complete published Core v0.1.0-beta.2 checksums for independent builds.
+
+- Identify direct PAM requests with both the Core SDK and this adapter's repository names and independent module versions. Inherit Core User-Agent diagnostic settings in convenience factories and snapshot validated metadata for explicit/custom HTTP paths via `WithUserAgentConfiguration`; hostname opt-out now applies to adapter requests as well.
+
+### Dependency upgrade
+
+- Upgrade the Core SDK dependency to the published `v0.1.0-beta.2` version.
 
 ## [0.1.0-beta.1] - 2026-10-27
 
-Migrated the adapter to `idaas-go-core-sdk v0.1.0-beta.1` (a breaking core release) and
-closed the review findings on credential-cache correctness, context lifecycle and
-tenant-configuration propagation.
+Migrated the adapter to `idaas-go-core-sdk v0.1.0-beta.1`, including its breaking
+interface changes, credential caching, context support and configuration propagation.
 
 ### Added
 
@@ -120,16 +130,10 @@ tenant-configuration propagation.
   degradation buffer into blanket `CredentialExpired`.
 - `truncateBody` cuts on a UTF-8 rune boundary, so a truncated error body never contains an
   invalid code point that a log pipeline might drop outright.
-- The concurrency test asserted "exactly one PAM call per burst", which the core SDK cannot
-  guarantee (its cache read is outside the lock that registers the refresh leader) — flaky in
-  ~20% of single runs and up to 7 calls under `-count=30` in one process. Split in two:
-  `TestGetCredentials_ConcurrentAccessIsSafe` now pins the real steady-state invariant
-  (warm cache ⇒ **zero** extra PAM calls under 16 concurrent readers, plus caller-mutation
-  isolation and value consistency), and `TestGetCredentials_ColdStartBurstAllCallersSucceed`
-  asserts only that every cold-start caller gets a valid credential, with no call-count
-  assertion. `go test -count=100` and `-race -count=30` are green.
+- Reuse fresh cached credentials under concurrent access and return independent
+  credential copies. Concurrent cold-start calls may issue multiple PAM requests.
 
-### Known limitations (upstream gaps, recorded here so they are not mistaken for adapter bugs)
+### Configuration boundaries
 
 - `staleValueBehavior` in the core SDK config does not reach the adapter's credential cache:
   beta.1 exposes no package-level getter for it (only deprecated `GetInstance().GetConfig()`).
@@ -137,5 +141,3 @@ tenant-configuration propagation.
 - `factory.WithTracePropagator` does not cover the adapter's outbound PAM call for the same
   reason. Inject a client built with
   `sdkhttp.NewDefaultHttpClient(...).WithTracePropagator(p)` via `WithHttpClient`.
-- Both gaps come from the core SDK exposing no package-level getter for these two settings;
-  worth requesting one upstream.

@@ -12,9 +12,9 @@ The guidelines below keep the adapter consistent, secure, and cross-language-ali
 
 ## Prerequisites
 
-- **Go >= 1.18** — the `go` directive in `go.mod` is the enforced floor. CI compiles the
-  dependency graph on a modern toolchain; raising the floor is a deliberate decision (see
-  *Coding standards*).
+- **Go >= 1.18**, matching `go.mod`. CI builds and tests on Go 1.18.x and the
+  development toolchain. The older toolchain checks source compatibility;
+  use a supported, security-patched Go release for production.
 - [`idaas-go-core-sdk`](https://github.com/cloud-idaas/idaas-go-core-sdk) resolved via `go.mod`
   (`go mod tidy` fetches it from the module proxy).
 - Familiarity with the Core SDK's `config` / `factory` / `provider` / `cache` / `errors` /
@@ -108,9 +108,19 @@ test logs only ever print `redact()` summaries (4-char prefix + length + SHA-256
 4. Make CI green: fmt, vet (incl. `-tags=integration`), build, unit tests with ≥ 80 % coverage
    over the library packages, and the vulnerability scan.
 5. If you touch the wire contract, the refresh time-point model, or the option surface, update
-   `README.md`, `README_zh.md`, `CHANGELOG.md` and the in-code doc comments **together** — they
-   have drifted apart before.
+   `README.md`, `README_zh.md`, `CHANGELOG.md` and the in-code doc comments **together**.
 6. Add a regression test for every bug fix; explain in the PR which failure mode it prevents.
+
+## Releases
+
+Publish the Core version required by `go.mod` first. Then update and review
+`go.sum`, pass CI on the final revision, and verify independent installation
+with `GOWORK=off` and no local replacements. From a clean clone of the public
+repository, tag the verified public commit with an approved annotated
+`vMAJOR.MINOR.PATCH[-prerelease]` tag and push it to trigger
+[Release](.github/workflows/release.yml). The workflow validates the tag,
+verifies the module and marks prerelease tags accordingly. Verify the published
+module from a clean consumer before announcing it; never move a published tag.
 
 ## Security disclosures
 

@@ -21,7 +21,7 @@ IDaaS（身份即服务）AKless 适配器 Go SDK —— 通过 IDaaS PAM（特�
 
 - Go >= 1.18
 - 依赖：
-  - idaas-go-core-sdk >= 0.1.0-beta.1
+  - idaas-go-core-sdk >= 0.1.0-beta.2
 
 ## 安装
 
@@ -68,7 +68,6 @@ go get github.com/cloud-idaas/idaas-go-akless-tencent-adapter
 package main
 
 import (
-	"fmt"
 	"log"
 
 	"github.com/cloud-idaas/idaas-go-akless-tencent-adapter/pam"
@@ -86,15 +85,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	cred, err := provider.GetCredentials()
-	if err != nil {
+	if _, err := provider.GetCredentials(); err != nil {
 		log.Fatal(err)
 	}
 
-	// 3. 使用腾讯云临时凭证
-	fmt.Println(cred.SecretId)
-	fmt.Println(cred.SecretKey)
-	fmt.Println(cred.Token)
+	log.Println("凭证获取成功")
 }
 ```
 
@@ -165,8 +160,7 @@ func describeConfigSource() string {
 // 为什么这样写：common.NewTokenCredential 返回的是"取一次就固定"的值对象，腾讯云 SDK
 // 不会回调本适配器刷新它；而它的字段在签名时被 SDK 无锁读取，后台 goroutine 直接改字段
 // 会与在飞请求构成数据竞争。客户端构造很轻，**到期后重建客户端**是 race-free 的姿势。
-// COS 侧不同：cos.AuthorizationTransport.SetCredential 自带读写锁，可原地轮换，
-// 见 samples/list-cos-buckets。
+// COS 示例在每次签名前向提供者获取当前凭证，见 samples/list-cos-buckets。
 func newClient(provider *pam.IDaaSPamTencentCloudCredentialsProvider) (*cls.Client, error) {
 	cred, err := provider.GetCredentials()
 	if err != nil {
@@ -266,7 +260,6 @@ import (
 
 const (
 	credentialTimeout = 30 * time.Second
-	rotateInterval    = 5 * time.Minute
 )
 
 // roleArn / region 的读取姿势与 list-cls-topics 一致：环境变量优先，未设置地域则默认 ap-guangzhou。
@@ -294,20 +287,6 @@ func describeConfigSource() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".cloud_idaas/client-config.json") + "（默认路径，未设 CLOUD_IDAAS_CONFIG_PATH）"
-}
-
-// refreshTransport 把适配器当前凭证写入 COS 传输层。
-//
-// cos.AuthorizationTransport 用读写锁保护凭证字段（SetCredential/GetCredential），
-// 因此可以在后台 goroutine 里原地轮换，无需重建 client。适配器自带缓存，
-// GetCredentials 命中缓存时不发网络请求，周期调用很轻。
-func refreshTransport(ctx context.Context, provider *pam.IDaaSPamTencentCloudCredentialsProvider, transport *cos.AuthorizationTransport) error {
-	cred, err := provider.GetCredentialsWithContext(ctx)
-	if err != nil {
-		return err
-	}
-	transport.SetCredential(cred.SecretId, cred.SecretKey, cred.Token)
-	return nil
 }
 
 func main() {
@@ -347,29 +326,8 @@ func main() {
 	// 4. Use TencentCloud credential to create TencentCloud client
 	u, _ := url.Parse(fmt.Sprintf("https://cos.%s.myqcloud.com", region()))
 	b := &cos.BaseURL{BucketURL: u}
-	transport := &cos.AuthorizationTransport{}
+	transport := &credentialTransport{provider: provider}
 	client := cos.NewClient(b, &http.Client{Transport: transport})
-
-	transport.SetCredential(cred.SecretId, cred.SecretKey, cred.Token)
-
-	// 长跑进程：后台按固定周期把适配器凭证同步进 transport（适配器会在 2/3 寿命点预取、
-	// 4/5 寿命点同步刷新，这里只需保证 transport 跟得上）。一次性 CLI 可删掉这段。
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		ticker := time.NewTicker(rotateInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				if err := refreshTransport(context.Background(), provider, transport); err != nil {
-					log.Printf("后台轮换 COS 凭证失败（不致命，下次会重试）：%v", err)
-				}
-			case <-stop:
-				return
-			}
-		}
-	}()
 
 	log.Printf("[4/4] 调用 COS Service.Get 列举 bucket（endpoint=%s）...", u)
 	result, _, err := client.Service.Get(context.Background())
@@ -389,6 +347,30 @@ func firstN(s string, n int) string {
 	}
 	return s[:n]
 }
+
+// credentialTransport obtains one credential snapshot for each signed request.
+// Fresh credentials come from the provider cache; expired credentials fail before signing.
+type credentialTransport struct {
+	provider  *pam.IDaaSPamTencentCloudCredentialsProvider
+	transport http.RoundTripper
+}
+
+func (t *credentialTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	credential, err := t.provider.GetCredentialsWithContext(request.Context())
+	if err != nil {
+		return nil, err
+	}
+	transport := t.transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	// Each request owns its signing tuple; concurrent requests share only the connection pool.
+	signer := &cos.AuthorizationTransport{
+		SecretID: credential.SecretId, SecretKey: credential.SecretKey,
+		SessionToken: credential.Token, Transport: transport,
+	}
+	return signer.RoundTrip(request)
+}
 ```
 
 ### 运行示例
@@ -404,7 +386,7 @@ export TENCENT_CLOUD_ROLE_ARN='qcs::cam::uin/<uin>:roleName/<role>'
 export TENCENT_CLOUD_REGION=ap-guangzhou              # 可选
 
 go run ./samples/list-cls-topics     # CLS DescribeTopics
-go run ./samples/list-cos-buckets    # COS Service.Get（列举 bucket）+ 后台轮换
+go run ./samples/list-cos-buckets    # COS Service.Get（列举 bucket）+ 每次签名前获取当前凭证
 ```
 
 两个示例都会按阶段打印 `[1/4]…[4/4]` 进度日志，所以"看起来卡住"时能直接看出卡在哪一段：
@@ -445,6 +427,14 @@ provider, err := pam.NewIDaaSPamTencentCloudCredentialsProvider(
 | `WithStaleValueBehavior` | `REFRESH` | 取 `BLOCK` / `ALLOW` / `REFRESH`；空值归一化为 `REFRESH`，其余取值拒绝（`InvalidStaleValueBehavior`） |
 | `WithHttpClient` | 核心 SDK 默认客户端 | 注入自定义客户端以支持代理、mTLS、自定义 TLS 或 trace 透传。注入后适配器不再自建客户端：超时、TLS、trace 全部由宿主客户端负责 |
 
+### User-Agent
+
+适配器向 IDaaS PAM 发出的请求包含 `idaas-go-core-sdk/<Core版本>` 和 `idaas-go-akless-tencent-adapter/<适配器自身版本>`。各组件独立读取模块构建版本或显式 `-ldflags -X` 注入值；本地源码替换显示 `0.0.0-dev`。
+
+便捷工厂继承 Core 的 hostname 开关／别名、应用名／版本和部署标签。高级构造器可传入 `WithUserAgentConfiguration(*config.HttpConfiguration)`，类型来自 Core 的 config 包；此选项仅控制 UA，既有超时及 TLS 选项语义不变。UA 在构造时校验并生成快照，自定义 HTTP 路径同样携带。
+
+适配器直接调用 PAM REST，不添加未使用的 `idaas-go-pam-client-sdk` 标识。Core 取票请求保留 Core 标识，云服务 SDK 的业务请求头仍由对应官方 SDK 管理。
+
 ### 配置生效范围
 
 核心 SDK 的配置项并非都会影响本适配器，明确如下：
@@ -452,6 +442,7 @@ provider, err := pam.NewIDaaSPamTencentCloudCredentialsProvider(
 | 核心 SDK 配置 | 是否影响适配器 PAM 调用 | 控制方式 |
 |---------------|--------------------------|----------|
 | `httpConfiguration.connectTimeout` / `readTimeout` | **是**，经 `GetTencentCloudCredentialsProvider` | 也可用 `WithConnectTimeout` / `WithReadTimeout` 按 provider 覆盖 |
+| `httpConfiguration.userAgent*` | **是**，经 `GetTencentCloudCredentialsProvider` | 也可用 `WithUserAgentConfiguration`；构造时校验并生成 UA 快照 |
 | `httpConfiguration.unsafeIgnoreSslCert` | **是**，仅经 `GetTencentCloudCredentialsProvider` | 适配器**不提供**任何关闭证书校验的选项；确有需要请用 `WithHttpClient` 自带客户端，把该决定明确留在自己代码里 |
 | `staleValueBehavior` | **否** —— 核心 SDK beta.1 未暴露读取该字段的包级 API | 请用 `WithStaleValueBehavior`。注意即便配成 `ALLOW`，适配器仍拒绝交出已过期凭证（见下） |
 | `factory.WithTracePropagator` | **否**（同样无 getter） | 注入 `sdkhttp.NewDefaultHttpClient(...).WithTracePropagator(p)` 构造的客户端即可 |
@@ -459,7 +450,7 @@ provider, err := pam.NewIDaaSPamTencentCloudCredentialsProvider(
 以下不变量与上述配置无关，始终成立：
 
 - **绝不返回已过期凭证。** 若刷新失败而缓存凭证已真正过期，调用以 `CredentialExpired` fail-fast，而不是把过期凭证交下去、在下游变成一个难以定位根因的 403。
-- **冷启动并发会放大调用。** 核心 SDK 在锁外读缓存、在锁内登记刷新 leader，两步不原子：16 并发首取实测最多 7 次 PAM 调用（理论上界即并发度）。这是**只在冷启动发生的一次性放大**，每个调用方拿到的仍是同一份有效凭证。稳态（缓存新鲜）下的并发读是**零** PAM 调用（已有单测钉死），因此不要把"每 N 个并发请求恰好 1 次调用"当作契约来断言或做限流依据。
+- **跨请求复用 provider。** 冷启动并发取凭证可能触发多次 PAM 请求，不保证每批并发恰好一次上游调用；有效的新鲜缓存直接复用，不调用 PAM。
 
 ## API 参考
 
@@ -467,7 +458,7 @@ provider, err := pam.NewIDaaSPamTencentCloudCredentialsProvider(
 
 | 函数 | 返回类型 | 说明 |
 |------|---------|------|
-| `GetTencentCloudCredentialsProvider(roleArn)` | `*IDaaSPamTencentCloudCredentialsProvider` | 创建腾讯云凭证提供者 |
+| `GetTencentCloudCredentialsProvider(roleArn)` | `(*IDaaSPamTencentCloudCredentialsProvider, error)` | 创建腾讯云凭证提供者 |
 
 ### 凭证提供者方法
 
@@ -492,6 +483,8 @@ provider, err := pam.NewIDaaSPamTencentCloudCredentialsProvider(
 
 ### 错误码
 
+PAM 非 2xx 响应返回 Core 的 `ClientError`（低于 500）或 `ServerError`（500 及以上），保留服务端业务码和请求 ID。错误消息包含 HTTP 状态码，不回显响应体。
+
 | 错误码 | 含义 | 重试建议 |
 |--------|------|----------|
 | `InvalidParameter` | 必填选项缺失或为空 | 否 — 修正配置 |
@@ -499,7 +492,7 @@ provider, err := pam.NewIDaaSPamTencentCloudCredentialsProvider(
 | `InvalidStaleValueBehavior` | `staleValueBehavior` 越出 `BLOCK` / `ALLOW` / `REFRESH` | 否 — 修正取值 |
 | `OidcTokenError` | 从核心 SDK 取 OIDC Token 失败 | 可 — 检查核心 SDK 凭证/配置与端点连通性 |
 | `HttpError` | 调用 PAM 的传输层失败 | 可 — 退避重试；仍有有效缓存时适配器会降级返回旧凭证 |
-| `PamApiError` | PAM 返回非 2xx（消息含状态码与截断响应体） | 视状态码 |
+| `PamApiError` | PAM 非 2xx 响应缺少业务码时的兜底码 | 视状态码 |
 | `ParseError` | PAM 响应字段缺失或结构不符 | 否 — 多为契约或服务端问题 |
 | `CredentialExpired` | 缓存凭证已真正过期且刷新不可用 | PAM 恢复后可 — 适配器不会交出过期凭证 |
 

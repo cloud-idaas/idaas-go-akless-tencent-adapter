@@ -17,7 +17,6 @@ import (
 
 const (
 	credentialTimeout = 30 * time.Second
-	rotateInterval    = 5 * time.Minute
 )
 
 // roleArn / region 的读取姿势与 list-cls-topics 一致：环境变量优先，未设置地域则默认 ap-guangzhou。
@@ -45,20 +44,6 @@ func describeConfigSource() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".cloud_idaas/client-config.json") + "（默认路径，未设 CLOUD_IDAAS_CONFIG_PATH）"
-}
-
-// refreshTransport 把适配器当前凭证写入 COS 传输层。
-//
-// cos.AuthorizationTransport 用读写锁保护凭证字段（SetCredential/GetCredential），
-// 因此可以在后台 goroutine 里原地轮换，无需重建 client。适配器自带缓存，
-// GetCredentials 命中缓存时不发网络请求，周期调用很轻。
-func refreshTransport(ctx context.Context, provider *pam.IDaaSPamTencentCloudCredentialsProvider, transport *cos.AuthorizationTransport) error {
-	cred, err := provider.GetCredentialsWithContext(ctx)
-	if err != nil {
-		return err
-	}
-	transport.SetCredential(cred.SecretId, cred.SecretKey, cred.Token)
-	return nil
 }
 
 func main() {
@@ -98,29 +83,8 @@ func main() {
 	// 4. Use TencentCloud credential to create TencentCloud client
 	u, _ := url.Parse(fmt.Sprintf("https://cos.%s.myqcloud.com", region()))
 	b := &cos.BaseURL{BucketURL: u}
-	transport := &cos.AuthorizationTransport{}
+	transport := &credentialTransport{provider: provider}
 	client := cos.NewClient(b, &http.Client{Transport: transport})
-
-	transport.SetCredential(cred.SecretId, cred.SecretKey, cred.Token)
-
-	// 长跑进程：后台按固定周期把适配器凭证同步进 transport（适配器会在 2/3 寿命点预取、
-	// 4/5 寿命点同步刷新，这里只需保证 transport 跟得上）。一次性 CLI 可删掉这段。
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		ticker := time.NewTicker(rotateInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				if err := refreshTransport(context.Background(), provider, transport); err != nil {
-					log.Printf("后台轮换 COS 凭证失败（不致命，下次会重试）：%v", err)
-				}
-			case <-stop:
-				return
-			}
-		}
-	}()
 
 	log.Printf("[4/4] 调用 COS Service.Get 列举 bucket（endpoint=%s）...", u)
 	result, _, err := client.Service.Get(context.Background())

@@ -9,11 +9,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	adapterconstants "github.com/cloud-idaas/idaas-go-akless-tencent-adapter/constants"
 	"github.com/cloud-idaas/idaas-go-akless-tencent-adapter/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/cache"
+	"github.com/cloud-idaas/idaas-go-core-sdk/config"
 	sdkconstants "github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	sdkdomain "github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
@@ -30,9 +30,6 @@ const (
 	defaultReadTimeout    = sdkconstants.DefaultReadTimeoutMs
 	minTimeoutMs          = 2000
 	maxTimeoutMs          = 60000
-
-	// maxErrorBodyLen 错误消息中引用的响应体最大长度，避免超大 body 膨胀日志。
-	maxErrorBodyLen = 512
 )
 
 // IDaaSPamTencentCloudCredentialsProvider 通过 IDaaS PAM Developer API 用 OIDC Token
@@ -54,6 +51,7 @@ type IDaaSPamTencentCloudCredentialsProvider struct {
 	developerApiEndpoint string
 	developerApiPath     string
 	httpClient           sdkhttp.HttpClient
+	userAgent            string
 	supplier             *cache.CachedResultSupplier[*domain.TencentCloudCredential]
 }
 
@@ -62,15 +60,16 @@ type CredentialsProviderOption func(*credentialsProviderConfig)
 
 // credentialsProviderConfig 是 functional option 的内部配置载体。
 type credentialsProviderConfig struct {
-	developerApiEndpoint string
-	idaasInstanceId      string
-	oidcTokenProvider    provider.OidcTokenProvider
-	roleArn              string
-	connectTimeout       int
-	readTimeout          int
-	httpClient           sdkhttp.HttpClient // WithHttpClient 注入（高级用法/测试打桩）
-	staleValueBehavior   enums.StaleValueBehavior
-	tlsSkipVerify        bool // 仅由便捷入口从核心 SDK 配置透传，不对外暴露开关
+	userAgentConfiguration *config.HttpConfiguration
+	developerApiEndpoint   string
+	idaasInstanceId        string
+	oidcTokenProvider      provider.OidcTokenProvider
+	roleArn                string
+	connectTimeout         int
+	readTimeout            int
+	httpClient             sdkhttp.HttpClient // WithHttpClient 注入（高级用法/测试打桩）
+	staleValueBehavior     enums.StaleValueBehavior
+	tlsSkipVerify          bool // 仅由便捷入口从核心 SDK 配置透传，不对外暴露开关
 }
 
 // WithDeveloperApiEndpoint 设置 PAM Developer API 端点（含协议前缀）。
@@ -211,7 +210,12 @@ func NewIDaaSPamTencentCloudCredentialsProvider(opts ...CredentialsProviderOptio
 			"staleValueBehavior must be one of BLOCK / ALLOW / REFRESH, got: "+string(staleBehavior), nil)
 	}
 
+	userAgent, err := sdkhttp.BuildUserAgentWithModule(cfg.userAgentConfiguration, adapterModulePath, sdkVersion)
+	if err != nil {
+		return nil, err
+	}
 	p := &IDaaSPamTencentCloudCredentialsProvider{
+		userAgent:            userAgent,
 		roleArn:              cfg.roleArn,
 		oidcTokenProvider:    cfg.oidcTokenProvider,
 		connectTimeout:       cfg.connectTimeout,
@@ -342,6 +346,7 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 
 	headers := map[string]string{
 		sdkconstants.HeaderAuthorization: "Bearer " + token,
+		sdkconstants.HeaderUserAgent:     p.userAgent,
 		sdkconstants.HeaderAccept:        sdkconstants.ContentTypeJson,
 	}
 
@@ -358,10 +363,9 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 		return nil, sdkerrors.NewCredentialError(adapterconstants.HttpError, "failed to call PAM API", err)
 	}
 
-	// 4. 非 2xx：携带状态码与截断后的响应体，便于排障（错误响应体不含已下发凭证）。
+	// 4. 保留错误分类、业务码与请求 ID，不回显响应体。
 	if !httpResponse.IsSuccess() {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.PamApiError,
-			fmt.Sprintf("PAM API returned status %d: %s", httpResponse.StatusCode, truncateBody(httpResponse.Body)), nil)
+		return nil, pamAPIError(httpResponse)
 	}
 
 	// 5. 解析响应：cloudAccountRoleAccessCredential.tencentCloudStsToken。
@@ -453,34 +457,13 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 	return &refreshResult, nil
 }
 
-// truncateBody 截断响应体用于错误消息，避免超大 body 膨胀日志。
-//
-// 在 rune 边界截断：byte 切片直接 [:max] 可能把一个多字节 UTF-8 字符从中间切开，
-// 产出无效 UTF-8。错误消息会进入日志 / 可观测链路，无效 UTF-8 可能被日志库丢弃
-// 或触发编码告警，反而淹没真正的根因。utf8.RuneStart 向前回退到字符起始字节，
-// 最多少几个字节，不影响截断目的。非 UTF-8 body（如二进制）按字节回退同样安全。
-func truncateBody(body []byte) string {
-	if len(body) <= maxErrorBodyLen {
-		return string(body)
-	}
-	cut := maxErrorBodyLen
-	for cut > 0 && !utf8.RuneStart(body[cut]) {
-		cut--
-	}
-	return string(body[:cut]) + "...(truncated)"
-}
-
-// parseUTCDate 解析 PAM 返回的过期时间（ISO 8601，兼容多种形态）。
-//
-// 覆盖：标准无小数秒（RFC3339）、带可选小数秒（RFC3339Nano，STS/PAM 类服务常见）、
-// 以及空格分隔的非标准形式（含/不含小数秒）。time.RFC3339 不接受小数秒，须显式列出
-// time.RFC3339Nano；缺该格式会让刷新持续 ParseError → 缓存耗尽 → 全量 CredentialExpired。
+// parseUTCDate accepts RFC3339 (including fractional seconds) and legacy space-separated dates.
 func parseUTCDate(dateStr string) (time.Time, error) {
 	if dateStr == "" {
 		return time.Time{}, fmt.Errorf("empty expiration date")
 	}
 	formats := []string{
-		time.RFC3339,                    // 2006-01-02T15:04:05Z07:00（无小数秒，覆盖 Z 与 +00:00）
+		time.RFC3339,                    // 2006-01-02T15:04:05Z07:00（含可选小数秒，覆盖 Z 与 +00:00）
 		time.RFC3339Nano,                // 2006-01-02T15:04:05.999999999Z07:00（带可选小数秒）
 		"2006-01-02 15:04:05",           // 空格分隔，无小数秒
 		"2006-01-02 15:04:05.999999999", // 空格分隔，带可选小数秒

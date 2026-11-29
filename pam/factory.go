@@ -70,6 +70,7 @@ func GetTencentCloudCredentialsProvider(roleArn string) (*IDaaSPamTencentCloudCr
 		WithDeveloperApiEndpoint(endpoint),
 		WithIdaasInstanceId(instanceId),
 		WithRoleArn(roleArn),
+		WithUserAgentConfiguration(factory.GetHttpConfig()),
 	}
 
 	// 租户级 httpConfiguration 一并透传：超时与 unsafeIgnoreSslCert 此前只作用于核心 SDK

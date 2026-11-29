@@ -2,28 +2,52 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master, "feature/**"]
   pull_request:
-    branches: [main]
+    branches: [main, master]
+  workflow_call:
 
 permissions:
   contents: read
 
+env:
+  GO_STABLE: "1.27.4"
+  GO_VULN_SOURCE: "1.26.11"
+  GOVULNCHECK_VERSION: "v1.10.0"
+
 jobs:
+  compatibility:
+    name: Go 1.18 compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.18.x"
+      - name: Build, vet and test on the minimum Go version
+        run: |
+          go build -mod=readonly ./...
+          go vet -tags=integration ./...
+          go test -mod=readonly -race ./...
+
   test:
     name: Lint & Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-go@v5
         with:
-          # go.mod declares `go 1.18` (the consumer-facing floor; see CONTRIBUTING "Coding
-          # standards"). CI builds/tests on a current toolchain so the floor is never tested
-          # *upwards* by accident — a dependency's own `go` directive is only a claim and,
-          # before Go 1.21, does not constrain the resolved graph. Vulnerability scanning is a
-          # separate job on the latest stable toolchain (govulncheck@latest needs Go >= 1.21).
-          go-version: "1.25"
+          go-version: ${{ env.GO_STABLE }}
           cache: true
 
       - name: Go fmt check
@@ -39,9 +63,7 @@ jobs:
         run: go vet ./...
 
       - name: Go vet (integration suite keeps compiling)
-        # The integration suite is behind `-tags=integration` and is never executed in CI (it
-        # needs a real IDaaS instance, a real client secret and a real Tencent Cloud role).
-        # Vetting it here stops it from rotting into a file that no longer compiles.
+        # Compile the live suite without executing cloud requests.
         run: go vet -tags=integration ./...
 
       - name: Build
@@ -49,23 +71,21 @@ jobs:
 
       - name: Test with coverage
         run: |
-          # Coverage is measured over the library packages only. samples/ are standalone
-          # `package main` programs with no tests; counting them would dilute the number
-          # (~54%) without telling us anything about the shipped code.
+          # Measure library coverage separately from sample entry points.
           go test ./domain/... ./pam/... ./constants/... \
             -race -covermode=atomic \
             -coverprofile=coverage.out \
             -coverpkg=./domain/...,./pam/...,./constants/...
           go tool cover -func=coverage.out | tail -1
-          # awk takes the last column (`94.4%`), tr strips the `%`. A `[0-9.]+$` regex against
-          # the raw line never matches because the line ends in `%` — that bug made this gate a
-          # no-op in an earlier revision.
           cov=$(go tool cover -func=coverage.out | tail -1 | awk '{print $NF}' | tr -d '%')
           echo "Total coverage (library packages): ${cov}%"
           if [ "$(awk -v c="$cov" 'BEGIN{print (c+0 < 80) ? 1 : 0}')" = "1" ]; then
             echo "::error::Coverage ${cov}% is below the 80% threshold"
             exit 1
           fi
+
+      - name: Test sample transports
+        run: go test -mod=readonly -race ./samples/...
 
       - name: Upload coverage
         if: always()
@@ -76,21 +96,20 @@ jobs:
 
   vuln-scan:
     name: Vulnerability scan
-    # Split from the build/test job: stdlib advisories are only fixed in the newest supported
-    # toolchain, so pinning this job to a version would make it go red as advisories roll. The
-    # declared floor is verified by the test job; here we scan with the latest stable toolchain
-    # and govulncheck@latest so the verdict stays in sync with the advisory database.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "stable"
+          go-version: ${{ env.GO_VULN_SOURCE }}
           cache: false
 
       - name: govulncheck
         run: |
           go version
           go env GOPROXY GOTOOLCHAIN
-          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+          go run golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION} ./...

@@ -11,6 +11,7 @@ import (
 	idaasconfig "github.com/cloud-idaas/idaas-go-core-sdk/config"
 	sdkconstants "github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/credential"
+	sdkdomain "github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/factory"
@@ -149,6 +150,10 @@ func TestGetTencentCloudCredentialsProvider_FactoryMissingEndpoint(t *testing.T)
 	// ClientSecretEnvVarName 指向的环境变量须有值，否则 provider 构造期可能因取不到 secret 报错，
 	// 把错误路径岔到别处。这里给一个 dummy 值，确保走到 endpoint 空校验分支。
 	t.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "dummy-secret-for-empty-endpoint-branch")
+	//nolint:staticcheck // Core exposes custom transport injection only through the instance API.
+	factory.GetInstance().WithHttpClient(&fakeHttpClient{handler: func(context.Context, *sdkdomain.HttpRequest) (*sdkdomain.HttpResponse, error) {
+		return &sdkdomain.HttpResponse{StatusCode: 200, Body: []byte(`{"access_token":"fixture","token_type":"Bearer","expires_in":3600}`)}, nil
+	}})
 
 	// 最小可过校验配置（对齐 core SDK factory.validTestConfig），故意不设 DeveloperApiEndpoint。
 	cfg := &idaasconfig.IDaaSClientConfig{

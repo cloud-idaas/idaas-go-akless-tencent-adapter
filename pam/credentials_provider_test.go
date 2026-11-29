@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	adapterconstants "github.com/cloud-idaas/idaas-go-akless-tencent-adapter/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/cache"
@@ -482,7 +481,14 @@ func TestGetCredentials_ErrorPaths(t *testing.T) {
 			if cred != nil {
 				t.Fatalf("expected nil credential, got %+v", cred)
 			}
-			assertCredentialErrorCode(t, err, tt.wantCode)
+			if tt.name == "pam 403" {
+				var clientError *sdkerrors.ClientError
+				if !errors.As(err, &clientError) || clientError.ErrorCode() != "denied" {
+					t.Fatalf("expected typed PAM denial: %v", err)
+				}
+			} else {
+				assertCredentialErrorCode(t, err, tt.wantCode)
+			}
 		})
 	}
 }
@@ -741,7 +747,10 @@ func TestGetCredentials_Non2xxEndToEnd(t *testing.T) {
 	}
 
 	_, err = p.GetCredentials()
-	assertCredentialErrorCode(t, err, adapterconstants.PamApiError)
+	var serverError *sdkerrors.ServerError
+	if !errors.As(err, &serverError) || serverError.ErrorCode() != adapterconstants.PamApiError || serverError.StatusCode != 500 {
+		t.Fatalf("expected server error: %v", err)
+	}
 	if !strings.Contains(err.Error(), "500") {
 		t.Fatalf("error should carry status code, got %v", err)
 	}
@@ -879,36 +888,5 @@ func TestParseUTCDate(t *testing.T) {
 		if _, err := parseUTCDate(bad); err == nil {
 			t.Fatalf("parseUTCDate(%q) expected error, got nil", bad)
 		}
-	}
-}
-
-func TestTruncateBody(t *testing.T) {
-	small := strings.Repeat("a", 10)
-	if got := truncateBody([]byte(small)); got != small {
-		t.Fatalf("small body should pass through, got %q", got)
-	}
-	huge := strings.Repeat("b", maxErrorBodyLen+100)
-	got := truncateBody([]byte(huge))
-	if !strings.HasSuffix(got, "...(truncated)") {
-		t.Fatalf("truncated body must carry suffix, got len=%d", len(got))
-	}
-	if len(got) != maxErrorBodyLen+len("...(truncated)") {
-		t.Fatalf("unexpected truncated length %d", len(got))
-	}
-
-	// 多字节 UTF-8：截断点必须落在 rune 边界，不能从字符中间切开产出无效 UTF-8。
-	// "中" 是 3 字节 rune；构造一个刚好让 maxErrorBodyLen 切在某个 "中" 中间的 body。
-	utf8Body := strings.Repeat("中", maxErrorBodyLen) // 3 * maxErrorBodyLen 字节
-	got = truncateBody([]byte(utf8Body))
-	if !strings.HasSuffix(got, "...(truncated)") {
-		t.Fatalf("utf8 truncated body must carry suffix, got len=%d", len(got))
-	}
-	if !utf8.ValidString(got) {
-		t.Fatalf("truncated body must be valid UTF-8, got %q", got)
-	}
-	// 回退到 rune 边界后，前缀长度应严格小于 maxErrorBodyLen（被切的多字节字符整体被让出）。
-	prefix := strings.TrimSuffix(got, "...(truncated)")
-	if rc := utf8.RuneCountInString(prefix); rc <= 0 || utf8.RuneCountInString(prefix)*3 != len(prefix) {
-		t.Fatalf("truncated prefix not rune-aligned: runes=%d bytes=%d", rc, len(prefix))
 	}
 }
