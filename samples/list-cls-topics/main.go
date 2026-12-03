@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/cloud-idaas/idaas-go-akless-tencent-adapter/pam"
@@ -37,6 +38,21 @@ func region() string {
 		return v
 	}
 	return "ap-guangzhou"
+}
+
+// durationOptions allows the example to request a lifetime within the role's limit.
+func durationOptions() []pam.CredentialsProviderOption {
+	value := os.Getenv("TENCENT_CLOUD_STS_DURATION_SECONDS")
+	if value == "" {
+		log.Print("[2/4] 使用 PAM 默认有效期")
+		return nil
+	}
+	seconds, err := strconv.Atoi(value)
+	if err != nil {
+		log.Fatalf("TENCENT_CLOUD_STS_DURATION_SECONDS must be an integer: %v", err)
+	}
+	log.Printf("[2/4] 请求 STS 有效期 %d 秒", seconds)
+	return []pam.CredentialsProviderOption{pam.WithDurationSeconds(seconds)}
 }
 
 // describeConfigSource 说明配置将从哪里加载，排障时第一眼就要看到这个。
@@ -87,7 +103,7 @@ func main() {
 
 	// 2. Create TencentCloud credentials provider via factory
 	log.Printf("[2/4] 创建腾讯云凭证提供者，roleArn=%s region=%s", roleArn(), region())
-	provider, err := pam.GetTencentCloudCredentialsProvider(roleArn())
+	provider, err := pam.GetTencentCloudCredentialsProviderWithOptions(roleArn(), durationOptions()...)
 	if err != nil {
 		log.Fatalf("[2/4] 创建提供者失败：%v", err)
 	}

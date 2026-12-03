@@ -3,9 +3,12 @@ package pam
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	adapterconstants "github.com/cloud-idaas/idaas-go-akless-tencent-adapter/constants"
 	idaasconfig "github.com/cloud-idaas/idaas-go-core-sdk/config"
@@ -186,6 +189,96 @@ func TestGetTencentCloudCredentialsProvider_FactoryMissingEndpoint(t *testing.T)
 	}
 	if !strings.Contains(cfgErr.Message, "developerApiEndpoint") {
 		t.Fatalf("error message should name the missing field, got: %s", cfgErr.Message)
+	}
+
+	p, err = GetTencentCloudCredentialsProviderWithOptions("qcs::cam::uin/100000:roleName/demo",
+		WithDeveloperApiEndpoint("https://pam.example.com"), WithDurationSeconds(1800))
+	if err != nil {
+		t.Fatalf("an explicit endpoint should fill the missing factory default: %v", err)
+	}
+	defer p.Close()
+	if p.developerApiEndpoint != "https://pam.example.com" || p.durationSeconds == nil || *p.durationSeconds != 1800 {
+		t.Fatal("factory did not preserve the explicit endpoint and STS duration")
+	}
+}
+
+func TestGetTencentCloudCredentialsProviderWithOptionsSendsDuration(t *testing.T) {
+	factory.Reset()
+	t.Cleanup(factory.Reset)
+	t.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "fixture-secret")
+	//nolint:staticcheck // Core exposes custom transport injection only through the instance API.
+	factory.GetInstance().WithHttpClient(&fakeHttpClient{handler: func(context.Context, *sdkdomain.HttpRequest) (*sdkdomain.HttpResponse, error) {
+		return &sdkdomain.HttpResponse{StatusCode: 200, Body: []byte(`{"access_token":"fixture","token_type":"Bearer","expires_in":3600}`)}, nil
+	}})
+	cfg := &idaasconfig.IDaaSClientConfig{
+		ClientId:             "test_client_id",
+		InstanceId:           "test_instance_id",
+		IssuerEndpoint:       "https://test.example.com/oauth2",
+		TokenEndpoint:        "https://test.example.com/oauth2/token",
+		Scope:                "api://test.example.com|read",
+		DeveloperApiEndpoint: "https://pam.example.test",
+		AuthnConfiguration: &idaasconfig.IdentityAuthenticationConfiguration{
+			AuthnMethod:            enums.TokenAuthnMethodClientSecretPost,
+			IdentityType:           enums.AuthenticationIdentityClient,
+			ClientSecretEnvVarName: "CLOUD_IDAAS_CLIENT_SECRET",
+		},
+	}
+	if err := factory.InitWithConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	role := "qcs::cam::uin/100000:roleName/demo"
+	defaultProvider, err := GetTencentCloudCredentialsProvider(role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer defaultProvider.Close()
+	if defaultProvider.durationSeconds != nil {
+		t.Fatal("the original factory should use the PAM default")
+	}
+	for _, option := range []CredentialsProviderOption{WithDeveloperApiEndpoint(""), WithIdaasInstanceId("")} {
+		_, err := GetTencentCloudCredentialsProviderWithOptions(role, option)
+		var configError *sdkerrors.ConfigError
+		if !errors.As(err, &configError) || configError.Code != adapterconstants.InvalidParameter ||
+			!strings.Contains(configError.Message, "after applying factory options") {
+			t.Fatalf("empty override should report the factory option error, got: %v", err)
+		}
+	}
+
+	_, err = GetTencentCloudCredentialsProviderWithOptions(role, WithIdaasInstanceId("other-instance"))
+	var instanceError *sdkerrors.ConfigError
+	if !errors.As(err, &instanceError) || instanceError.Code != adapterconstants.InvalidParameter ||
+		!strings.Contains(instanceError.Message, "WithOidcTokenProvider") {
+		t.Fatalf("switching instances should require a matching token provider, got: %v", err)
+	}
+	otherProvider, err := GetTencentCloudCredentialsProviderWithOptions(role,
+		WithIdaasInstanceId("other-instance"), WithOidcTokenProvider(&fakeOidcTokenProvider{}))
+	if err != nil {
+		t.Fatalf("an explicit token provider should allow switching instances: %v", err)
+	}
+	defer otherProvider.Close()
+
+	body := pamSuccessBody(time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+	requests := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.URL.Query().Get("durationSeconds")
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+	p, err := GetTencentCloudCredentialsProviderWithOptions(role,
+		WithOidcTokenProvider(&fakeOidcTokenProvider{token: "oidc"}),
+		WithDeveloperApiEndpoint(server.URL), WithDurationSeconds(1800))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if _, err := p.GetCredentials(); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 1 {
+		t.Fatalf("PAM calls = %d, want 1", len(requests))
+	}
+	if duration := <-requests; duration != "1800" {
+		t.Errorf("durationSeconds = %q, want 1800", duration)
 	}
 }
 

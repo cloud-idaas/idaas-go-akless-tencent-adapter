@@ -81,7 +81,7 @@ func main() {
 	}
 
 	// 2. 通过工厂创建腾讯云凭证提供者
-	provider, err := pam.GetTencentCloudCredentialsProvider("your-role-arn")
+	provider, err := pam.GetTencentCloudCredentialsProviderWithOptions("your-role-arn", pam.WithDurationSeconds(1800))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -110,6 +110,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/cloud-idaas/idaas-go-akless-tencent-adapter/pam"
@@ -141,6 +142,21 @@ func region() string {
 		return v
 	}
 	return "ap-guangzhou"
+}
+
+// durationOptions allows the example to request a lifetime within the role's limit.
+func durationOptions() []pam.CredentialsProviderOption {
+	value := os.Getenv("TENCENT_CLOUD_STS_DURATION_SECONDS")
+	if value == "" {
+		log.Print("[2/4] 使用 PAM 默认有效期")
+		return nil
+	}
+	seconds, err := strconv.Atoi(value)
+	if err != nil {
+		log.Fatalf("TENCENT_CLOUD_STS_DURATION_SECONDS must be an integer: %v", err)
+	}
+	log.Printf("[2/4] 请求 STS 有效期 %d 秒", seconds)
+	return []pam.CredentialsProviderOption{pam.WithDurationSeconds(seconds)}
 }
 
 // describeConfigSource 说明配置将从哪里加载，排障时第一眼就要看到这个。
@@ -191,7 +207,7 @@ func main() {
 
 	// 2. Create TencentCloud credentials provider via factory
 	log.Printf("[2/4] 创建腾讯云凭证提供者，roleArn=%s region=%s", roleArn(), region())
-	provider, err := pam.GetTencentCloudCredentialsProvider(roleArn())
+	provider, err := pam.GetTencentCloudCredentialsProviderWithOptions(roleArn(), durationOptions()...)
 	if err != nil {
 		log.Fatalf("[2/4] 创建提供者失败：%v", err)
 	}
@@ -238,7 +254,7 @@ func firstN(s string, n int) string {
 
 ### COS (cos-go-sdk-v5)
 
-列举 COS 存储桶，见 [samples/list-cos-buckets](samples/list-cos-buckets)：
+使用 [samples/list-cos-buckets](samples/list-cos-buckets) 的逐请求签名 transport 列举 COS 存储桶：
 
 ```go
 package main
@@ -251,6 +267,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/cloud-idaas/idaas-go-akless-tencent-adapter/pam"
@@ -260,6 +277,7 @@ import (
 
 const (
 	credentialTimeout = 30 * time.Second
+	cosRequestTimeout = 60 * time.Second
 )
 
 // roleArn / region 的读取姿势与 list-cls-topics 一致：环境变量优先，未设置地域则默认 ap-guangzhou。
@@ -276,6 +294,21 @@ func region() string {
 		return v
 	}
 	return "ap-guangzhou"
+}
+
+// durationOptions allows the example to request a lifetime within the role's limit.
+func durationOptions() []pam.CredentialsProviderOption {
+	value := os.Getenv("TENCENT_CLOUD_STS_DURATION_SECONDS")
+	if value == "" {
+		log.Print("[2/4] 使用 PAM 默认有效期")
+		return nil
+	}
+	seconds, err := strconv.Atoi(value)
+	if err != nil {
+		log.Fatalf("TENCENT_CLOUD_STS_DURATION_SECONDS must be an integer: %v", err)
+	}
+	log.Printf("[2/4] 请求 STS 有效期 %d 秒", seconds)
+	return []pam.CredentialsProviderOption{pam.WithDurationSeconds(seconds)}
 }
 
 func describeConfigSource() string {
@@ -303,7 +336,7 @@ func main() {
 
 	// 2. Create TencentCloud credentials provider via factory
 	log.Printf("[2/4] 创建腾讯云凭证提供者，roleArn=%s region=%s", roleArn(), region())
-	provider, err := pam.GetTencentCloudCredentialsProvider(roleArn())
+	provider, err := pam.GetTencentCloudCredentialsProviderWithOptions(roleArn(), durationOptions()...)
 	if err != nil {
 		log.Fatalf("[2/4] 创建提供者失败：%v", err)
 	}
@@ -327,7 +360,7 @@ func main() {
 	u, _ := url.Parse(fmt.Sprintf("https://cos.%s.myqcloud.com", region()))
 	b := &cos.BaseURL{BucketURL: u}
 	transport := &credentialTransport{provider: provider}
-	client := cos.NewClient(b, &http.Client{Transport: transport})
+	client := cos.NewClient(b, &http.Client{Transport: transport, Timeout: cosRequestTimeout})
 
 	log.Printf("[4/4] 调用 COS Service.Get 列举 bucket（endpoint=%s）...", u)
 	result, _, err := client.Service.Get(context.Background())
@@ -347,30 +380,6 @@ func firstN(s string, n int) string {
 	}
 	return s[:n]
 }
-
-// credentialTransport obtains one credential snapshot for each signed request.
-// Fresh credentials come from the provider cache; expired credentials fail before signing.
-type credentialTransport struct {
-	provider  *pam.IDaaSPamTencentCloudCredentialsProvider
-	transport http.RoundTripper
-}
-
-func (t *credentialTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	credential, err := t.provider.GetCredentialsWithContext(request.Context())
-	if err != nil {
-		return nil, err
-	}
-	transport := t.transport
-	if transport == nil {
-		transport = http.DefaultTransport
-	}
-	// Each request owns its signing tuple; concurrent requests share only the connection pool.
-	signer := &cos.AuthorizationTransport{
-		SecretID: credential.SecretId, SecretKey: credential.SecretKey,
-		SessionToken: credential.Token, Transport: transport,
-	}
-	return signer.RoundTrip(request)
-}
 ```
 
 ### 运行示例
@@ -384,6 +393,7 @@ export CLOUD_IDAAS_CONFIG_PATH=/abs/path/client-config.json
 read -rs "IDAAS_CLIENT_SECRET?输入 client 密钥: " && export IDAAS_CLIENT_SECRET
 export TENCENT_CLOUD_ROLE_ARN='qcs::cam::uin/<uin>:roleName/<role>'
 export TENCENT_CLOUD_REGION=ap-guangzhou              # 可选
+# export TENCENT_CLOUD_STS_DURATION_SECONDS=1800
 
 go run ./samples/list-cls-topics     # CLS DescribeTopics
 go run ./samples/list-cos-buckets    # COS Service.Get（列举 bucket）+ 每次签名前获取当前凭证
@@ -409,6 +419,7 @@ provider, err := pam.NewIDaaSPamTencentCloudCredentialsProvider(
     pam.WithIdaasInstanceId("your-idaas-instance-id"),
     pam.WithOidcTokenProvider(yourOidcTokenProvider),
     pam.WithRoleArn("your-role-arn"),
+    // pam.WithDurationSeconds(3600), // 可选，900 至 43200 秒。省略时使用服务端默认值。
     pam.WithConnectTimeout(5000), // 0 = 默认值；合法区间 [2000, 60000] ms
     pam.WithReadTimeout(10000),   // 0 = 默认值；合法区间 [2000, 60000] ms
     // 可选项：
@@ -420,7 +431,7 @@ provider, err := pam.NewIDaaSPamTencentCloudCredentialsProvider(
 | 选项 | 默认值 | 说明 |
 |------|--------|------|
 | `WithDeveloperApiEndpoint` | —（必填） | 需含协议前缀；便捷入口从核心 SDK 工厂自动获取 |
-| `WithIdaasInstanceId` | —（必填） | 以 `url.PathEscape` 转义后拼入 URL path |
+| `WithIdaasInstanceId` | —（必填） | 以 `url.PathEscape` 转义后拼入 URL path 使用 Factory 切换实例时须同时提供该实例对应的 OIDC token provider。 |
 | `WithOidcTokenProvider` | —（必填） | `provider.OidcTokenProvider`；可桥接核心 SDK 凭证提供者，测试中可注入桩实现 |
 | `WithRoleArn` | —（必填） | 作为 `cloudAccountRoleExternalId` query 参数发送 |
 | `WithConnectTimeout` / `WithReadTimeout` | 5000 / 10000 ms | `0` 保持默认；越界在构造期拒绝（`ConnectTimeoutNotValid` / `ReadTimeoutNotValid`），与核心 SDK 配置校验同口径 |
@@ -545,6 +556,7 @@ IDAAS_INTEGRATION=on go test -tags=integration ./pam/ -run TestIntegration -v -t
 | `IDAAS_INTEGRATION=on` | 总开关，非 `on` 一律 Skip |
 | `TENCENT_API_PROBE=off` | 跳过真实 CLS `DescribeTopics` 探测（凭证链路仍跑） |
 | `TENCENT_CLOUD_REGION` | 探测用的地域，默认 `ap-guangzhou` |
+| `TENCENT_CLOUD_STS_DURATION_SECONDS` | CLS 和 COS 示例请求的 STS 有效期，范围 900 到 43200 秒，省略时使用 PAM 默认值。角色可限制最大有效期。 |
 | `IDAAS_INTEGRATION_TIMEOUT` | 单次取凭证超时，默认 `30s` |
 
 缺失项会直接给出可执行的补齐提示，而不是抛一个难以定位的网络错误。探测用例把

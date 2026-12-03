@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 
 	"github.com/cloud-idaas/idaas-go-akless-tencent-adapter/pam"
@@ -15,9 +17,11 @@ type credentialTransport struct {
 }
 
 func (t *credentialTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	credential, err := t.provider.GetCredentialsWithContext(request.Context())
+	ctx, cancel := context.WithTimeout(request.Context(), credentialTimeout)
+	defer cancel()
+	credential, err := t.provider.GetCredentialsWithContext(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("obtain PAM STS credentials: %w", err)
 	}
 	transport := t.transport
 	if transport == nil {

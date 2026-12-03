@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Dependency upgrade
 
 - Upgrade the Core SDK dependency to the published `v0.1.0-beta.2` version.
+- The COS sample obtains a valid STS snapshot before each request is signed,
+  using the adapter cache in place of periodic transport credential updates.
 
 ## [0.1.0-beta.1] - 2026-10-27
 

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/cloud-idaas/idaas-go-akless-tencent-adapter/pam"
@@ -17,6 +18,7 @@ import (
 
 const (
 	credentialTimeout = 30 * time.Second
+	cosRequestTimeout = 60 * time.Second
 )
 
 // roleArn / region 的读取姿势与 list-cls-topics 一致：环境变量优先，未设置地域则默认 ap-guangzhou。
@@ -33,6 +35,21 @@ func region() string {
 		return v
 	}
 	return "ap-guangzhou"
+}
+
+// durationOptions allows the example to request a lifetime within the role's limit.
+func durationOptions() []pam.CredentialsProviderOption {
+	value := os.Getenv("TENCENT_CLOUD_STS_DURATION_SECONDS")
+	if value == "" {
+		log.Print("[2/4] 使用 PAM 默认有效期")
+		return nil
+	}
+	seconds, err := strconv.Atoi(value)
+	if err != nil {
+		log.Fatalf("TENCENT_CLOUD_STS_DURATION_SECONDS must be an integer: %v", err)
+	}
+	log.Printf("[2/4] 请求 STS 有效期 %d 秒", seconds)
+	return []pam.CredentialsProviderOption{pam.WithDurationSeconds(seconds)}
 }
 
 func describeConfigSource() string {
@@ -60,7 +77,7 @@ func main() {
 
 	// 2. Create TencentCloud credentials provider via factory
 	log.Printf("[2/4] 创建腾讯云凭证提供者，roleArn=%s region=%s", roleArn(), region())
-	provider, err := pam.GetTencentCloudCredentialsProvider(roleArn())
+	provider, err := pam.GetTencentCloudCredentialsProviderWithOptions(roleArn(), durationOptions()...)
 	if err != nil {
 		log.Fatalf("[2/4] 创建提供者失败：%v", err)
 	}
@@ -84,7 +101,7 @@ func main() {
 	u, _ := url.Parse(fmt.Sprintf("https://cos.%s.myqcloud.com", region()))
 	b := &cos.BaseURL{BucketURL: u}
 	transport := &credentialTransport{provider: provider}
-	client := cos.NewClient(b, &http.Client{Transport: transport})
+	client := cos.NewClient(b, &http.Client{Transport: transport, Timeout: cosRequestTimeout})
 
 	log.Printf("[4/4] 调用 COS Service.Get 列举 bucket（endpoint=%s）...", u)
 	result, _, err := client.Service.Get(context.Background())

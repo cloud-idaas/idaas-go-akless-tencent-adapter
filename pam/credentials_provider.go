@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -42,6 +43,7 @@ const (
 //
 // 并发安全：凭证获取与后台预取可并发执行，可在多个腾讯云客户端实例间共享同一 provider。
 type IDaaSPamTencentCloudCredentialsProvider struct {
+	durationSeconds      *int
 	roleArn              string
 	oidcToken            atomic.Value // 最近一次使用的 OIDC Token，供 GetOIDCToken() 观测
 	oidcTokenProvider    provider.OidcTokenProvider
@@ -60,6 +62,7 @@ type CredentialsProviderOption func(*credentialsProviderConfig)
 
 // credentialsProviderConfig 是 functional option 的内部配置载体。
 type credentialsProviderConfig struct {
+	durationSeconds        *int
 	userAgentConfiguration *config.HttpConfiguration
 	developerApiEndpoint   string
 	idaasInstanceId        string
@@ -98,6 +101,14 @@ func WithOidcTokenProvider(p provider.OidcTokenProvider) CredentialsProviderOpti
 func WithRoleArn(roleArn string) CredentialsProviderOption {
 	return func(c *credentialsProviderConfig) {
 		c.roleArn = roleArn
+	}
+}
+
+// WithDurationSeconds requests a PAM STS lifetime of 900 to 43200 seconds.
+// Omit this option to use the service default. Zero is outside the supported range.
+func WithDurationSeconds(seconds int) CredentialsProviderOption {
+	return func(c *credentialsProviderConfig) {
+		c.durationSeconds = &seconds
 	}
 }
 
@@ -163,6 +174,10 @@ func withUnsafeIgnoreSSLCert(skip bool) CredentialsProviderOption {
 // roleArn / oidcTokenProvider / idaasInstanceId / developerApiEndpoint 均为必填，
 // 缺失即返回 InvalidParameter，避免空值进入下游 URL 构造后才在运行期暴露。
 func NewIDaaSPamTencentCloudCredentialsProvider(opts ...CredentialsProviderOption) (*IDaaSPamTencentCloudCredentialsProvider, error) {
+	return newTencentCloudCredentialsProvider(applyCredentialsProviderOptions(opts))
+}
+
+func applyCredentialsProviderOptions(opts []CredentialsProviderOption) *credentialsProviderConfig {
 	cfg := &credentialsProviderConfig{
 		connectTimeout: defaultConnectTimeout,
 		readTimeout:    defaultReadTimeout,
@@ -170,7 +185,16 @@ func NewIDaaSPamTencentCloudCredentialsProvider(opts ...CredentialsProviderOptio
 	for _, opt := range opts {
 		opt(cfg)
 	}
+	return cfg
+}
 
+func newTencentCloudCredentialsProvider(cfg *credentialsProviderConfig) (*IDaaSPamTencentCloudCredentialsProvider, error) {
+	const minDurationSeconds, maxDurationSeconds = 900, 43200
+	if cfg.durationSeconds != nil && (*cfg.durationSeconds < minDurationSeconds || *cfg.durationSeconds > maxDurationSeconds) {
+		message := fmt.Sprintf("durationSeconds must be between %d and %d, got %d",
+			minDurationSeconds, maxDurationSeconds, *cfg.durationSeconds)
+		return nil, sdkerrors.NewCredentialError(adapterconstants.InvalidParameter, message, nil)
+	}
 	if cfg.roleArn == "" {
 		return nil, sdkerrors.NewCredentialError(adapterconstants.InvalidParameter, "roleArn cannot be empty", nil)
 	}
@@ -216,6 +240,7 @@ func NewIDaaSPamTencentCloudCredentialsProvider(opts ...CredentialsProviderOptio
 	}
 	p := &IDaaSPamTencentCloudCredentialsProvider{
 		userAgent:            userAgent,
+		durationSeconds:      cfg.durationSeconds,
 		roleArn:              cfg.roleArn,
 		oidcTokenProvider:    cfg.oidcTokenProvider,
 		connectTimeout:       cfg.connectTimeout,
@@ -341,6 +366,9 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 	// 2. 构建 PAM 请求：GET {endpoint}{path}?cloudAccountRoleExternalId={roleArn}
 	queryParams := url.Values{}
 	queryParams.Set(adapterconstants.CloudAccountRoleExternalId, p.roleArn)
+	if p.durationSeconds != nil {
+		queryParams.Set(adapterconstants.DurationSeconds, strconv.Itoa(*p.durationSeconds))
+	}
 
 	requestURL := p.developerApiEndpoint + p.developerApiPath
 

@@ -1,6 +1,8 @@
 package pam
 
 import (
+	"strings"
+
 	"context"
 
 	adapterconstants "github.com/cloud-idaas/idaas-go-akless-tencent-adapter/constants"
@@ -45,7 +47,8 @@ func (a *oidcTokenAdapter) GetOidcTokenWithContext(ctx context.Context) (string,
 //
 // 仅需传入 roleArn，其余参数（developerApiEndpoint / idaasInstanceId / credentialProvider）
 // 从已初始化的核心 SDK 工厂自动获取，需先调用 factory.Init / factory.InitWithConfig。
-// 多实例等高级场景请用全参构造器 NewIDaaSPamTencentCloudCredentialsProvider(With*...)。
+// 要保留 Core 配置并覆盖端点、实例或有效期，请使用 GetTencentCloudCredentialsProviderWithOptions。
+// 无需 Core 工厂时，请使用 NewIDaaSPamTencentCloudCredentialsProvider。
 //
 // 走核心 SDK 的包级稳定 API（factory.GetIDaaSCredentialProvider /
 // factory.GetDeveloperApiEndpoint / factory.GetIDaaSInstanceId），不依赖已 Deprecated 的
@@ -53,6 +56,14 @@ func (a *oidcTokenAdapter) GetOidcTokenWithContext(ctx context.Context) (string,
 // 脱钩以免核心 SDK 升级时编译失败。未初始化时 GetIDaaSCredentialProvider 返回 NotInit 错误
 // 并透传（旧写法 GetConfig() 返回 nil 会在此处空指针 panic）。
 func GetTencentCloudCredentialsProvider(roleArn string) (*IDaaSPamTencentCloudCredentialsProvider, error) {
+	return GetTencentCloudCredentialsProviderWithOptions(roleArn)
+}
+
+// GetTencentCloudCredentialsProviderWithOptions 使用已初始化的 Core SDK 工厂作为配置来源。
+// options 在 Core 配置和 roleArn 之后应用，可补齐端点或覆盖默认值。WithDurationSeconds 可指定 STS 有效期。
+// 如需切换 IDaaS 实例，请同时通过 WithOidcTokenProvider 提供该实例的 token provider。
+// 无需 Core 工厂时，使用 NewIDaaSPamTencentCloudCredentialsProvider。
+func GetTencentCloudCredentialsProviderWithOptions(roleArn string, options ...CredentialsProviderOption) (*IDaaSPamTencentCloudCredentialsProvider, error) {
 	credProvider, err := factory.GetIDaaSCredentialProvider()
 	if err != nil {
 		return nil, err
@@ -60,13 +71,10 @@ func GetTencentCloudCredentialsProvider(roleArn string) (*IDaaSPamTencentCloudCr
 
 	endpoint := factory.GetDeveloperApiEndpoint()
 	instanceId := factory.GetIDaaSInstanceId()
-	if endpoint == "" || instanceId == "" {
-		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter,
-			"core SDK factory config missing developerApiEndpoint or idaasInstanceId, call factory.Init() first", nil)
-	}
 
+	coreTokenProvider := &oidcTokenAdapter{credProvider: credProvider}
 	opts := []CredentialsProviderOption{
-		WithOidcTokenProvider(&oidcTokenAdapter{credProvider: credProvider}),
+		WithOidcTokenProvider(coreTokenProvider),
 		WithDeveloperApiEndpoint(endpoint),
 		WithIdaasInstanceId(instanceId),
 		WithRoleArn(roleArn),
@@ -96,5 +104,34 @@ func GetTencentCloudCredentialsProvider(roleArn string) (*IDaaSPamTencentCloudCr
 	//   - tracePropagator：factory.WithTracePropagator 注入的透传器只作用于核心 SDK 出站调用，
 	//     同样无 getter。需要 akless 段链路连续，请用 WithHttpClient 传入
 	//     sdkhttp.NewDefaultHttpClient(...).WithTracePropagator(p) 自建客户端。
-	return NewIDaaSPamTencentCloudCredentialsProvider(opts...)
+	cfg := applyCredentialsProviderOptions(append(opts, options...))
+	if cfg.developerApiEndpoint == "" || cfg.idaasInstanceId == "" {
+		if len(options) == 0 {
+			return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter,
+				"core SDK factory config missing developerApiEndpoint or idaasInstanceId, call factory.Init() first", nil)
+		}
+
+		var messages []string
+		if cfg.developerApiEndpoint == "" {
+			message := "configure developerApiEndpoint in Core or pass WithDeveloperApiEndpoint"
+			if endpoint != "" {
+				message = "WithDeveloperApiEndpoint overrides developerApiEndpoint with an empty value"
+			}
+			messages = append(messages, message)
+		}
+		if cfg.idaasInstanceId == "" {
+			message := "configure idaasInstanceId in Core or pass WithIdaasInstanceId"
+			if instanceId != "" {
+				message = "WithIdaasInstanceId overrides idaasInstanceId with an empty value"
+			}
+			messages = append(messages, message)
+		}
+		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter,
+			"missing configuration after applying factory options: "+strings.Join(messages, "; "), nil)
+	}
+	if instanceId != "" && cfg.idaasInstanceId != instanceId && cfg.oidcTokenProvider == coreTokenProvider {
+		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter,
+			"changing idaasInstanceId requires WithOidcTokenProvider for that IDaaS instance", nil)
+	}
+	return newTencentCloudCredentialsProvider(cfg)
 }
