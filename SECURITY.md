@@ -3,7 +3,7 @@
 This adapter obtains **Tencent Cloud STS temporary credentials**
 (`tmpSecretId` / `tmpSecretKey` / `token`) from the IDaaS PAM Developer API using an OIDC
 token minted by the IDaaS Core SDK, and adapts them to
-`github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common.CredentialsProvider` and
+`github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common.Provider` and
 `cos-go-sdk-v5`. Security is a top priority. This document describes how to report
 vulnerabilities responsibly and what to expect.
 
@@ -42,6 +42,8 @@ coordinated after the fix is available.
 
 ## Scope
 
+Keep native cloud SDK credential objects, adapter credential fields and getter values out of logs and serialized diagnostics.
+
 In scope:
 
 - Credential leakage (`tmpSecretId` / `tmpSecretKey` / `token` / OIDC token / client secret)
@@ -51,7 +53,7 @@ In scope:
 - Authentication or authorization bypass anywhere in the OIDC → PAM → STS refresh chain.
 - Cache / staleness defects that can serve an **expired** credential to a downstream Tencent
   Cloud SDK, or that keep using a credential after PAM revokes it. The 2xx-but-already-expired
-  response path (`CredentialExpired`) is part of this contract.
+  response path (`ExpiredPamCredential`) is part of this contract.
 - URL / header injection in the PAM request construction, and path injection via the
   `idaasInstanceId` interpolated into the request path (it is `url.PathEscape`d — a bypass is
   in scope).

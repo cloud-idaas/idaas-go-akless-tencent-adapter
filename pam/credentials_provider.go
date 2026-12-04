@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	adapterconstants "github.com/cloud-idaas/idaas-go-akless-tencent-adapter/constants"
@@ -21,6 +20,7 @@ import (
 	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	sdkhttp "github.com/cloud-idaas/idaas-go-core-sdk/http"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
+	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
 
 // 超时默认值与合法区间均取自核心 SDK 的单一来源（constants.Default*TimeoutMs 与
@@ -36,16 +36,10 @@ const (
 // IDaaSPamTencentCloudCredentialsProvider 通过 IDaaS PAM Developer API 用 OIDC Token
 // 换取腾讯云 STS 临时凭证（SecretId / SecretKey / Token），供腾讯云 SDK 使用。
 //
-// 缓存与刷新复用核心 SDK 的 cache.CachedResultSupplier（StaleValueBehaviorRefresh +
-// singleflight），寿命点由核心 SDK 的 cache.NewRefreshResult 统一计算（预取 2/3 寿命、
-// stale 4/5 寿命，含防惊群 jitter）。刷新失败时降级返回仍在缓冲期内的旧凭证；旧凭证
-// 亦真正过期时 fail-fast，绝不把过期凭证交给下游。
-//
-// 并发安全：凭证获取与后台预取可并发执行，可在多个腾讯云客户端实例间共享同一 provider。
+// 缓存凭据可供多个客户端并发使用。STRICT 模式传播同步刷新失败，LENIENT 仅在原凭据仍有效时回退。
 type IDaaSPamTencentCloudCredentialsProvider struct {
 	durationSeconds      *int
 	roleArn              string
-	oidcToken            atomic.Value // 最近一次使用的 OIDC Token，供 GetOIDCToken() 观测
 	oidcTokenProvider    provider.OidcTokenProvider
 	connectTimeout       int
 	readTimeout          int
@@ -57,16 +51,28 @@ type IDaaSPamTencentCloudCredentialsProvider struct {
 	supplier             *cache.CachedResultSupplier[*domain.TencentCloudCredential]
 }
 
+// String redacts the provider's dependencies and configuration in diagnostics.
+func (IDaaSPamTencentCloudCredentialsProvider) String() string {
+	return "IDaaSPamTencentCloudCredentialsProvider{redacted}"
+}
+
+// GoString redacts the provider in Go-syntax diagnostics.
+func (p IDaaSPamTencentCloudCredentialsProvider) GoString() string { return p.String() }
+
 // CredentialsProviderOption 配置 IDaaSPamTencentCloudCredentialsProvider 的函数式选项。
 type CredentialsProviderOption func(*credentialsProviderConfig)
 
 // credentialsProviderConfig 是 functional option 的内部配置载体。
 type credentialsProviderConfig struct {
+	failureMode            *enums.FailureMode
 	durationSeconds        *int
 	userAgentConfiguration *config.HttpConfiguration
 	developerApiEndpoint   string
 	idaasInstanceId        string
 	oidcTokenProvider      provider.OidcTokenProvider
+	credentialProvider     provider.IDaaSCredentialProvider
+	credentialSourceSet    bool
+	requireHTTPS           bool
 	roleArn                string
 	connectTimeout         int
 	readTimeout            int
@@ -75,7 +81,7 @@ type credentialsProviderConfig struct {
 	tlsSkipVerify          bool // 仅由便捷入口从核心 SDK 配置透传，不对外暴露开关
 }
 
-// WithDeveloperApiEndpoint 设置 PAM Developer API 端点（含协议前缀）。
+// WithDeveloperApiEndpoint accepts a host or an HTTP(S) URL. Bare hosts use HTTPS.
 func WithDeveloperApiEndpoint(endpoint string) CredentialsProviderOption {
 	return func(c *credentialsProviderConfig) {
 		c.developerApiEndpoint = endpoint
@@ -93,7 +99,17 @@ func WithIdaasInstanceId(instanceId string) CredentialsProviderOption {
 // oidcTokenAdapter 桥接而来，测试中可直接注入桩实现）。
 func WithOidcTokenProvider(p provider.OidcTokenProvider) CredentialsProviderOption {
 	return func(c *credentialsProviderConfig) {
-		c.oidcTokenProvider = p
+		c.oidcTokenProvider = nonNilCredential(p)
+		c.credentialSourceSet = true
+	}
+}
+
+// WithCredentialProvider uses a Core credential provider as the PAM bearer-token source.
+// An explicit non-nil WithOidcTokenProvider takes precedence in either option order.
+func WithCredentialProvider(p provider.IDaaSCredentialProvider) CredentialsProviderOption {
+	return func(c *credentialsProviderConfig) {
+		c.credentialProvider = nonNilCredential(p)
+		c.credentialSourceSet = true
 	}
 }
 
@@ -144,16 +160,21 @@ func WithHttpClient(client sdkhttp.HttpClient) CredentialsProviderOption {
 	}
 }
 
-// WithStaleValueBehavior 设置凭证进入 stale 窗口后的取值策略：BLOCK / ALLOW / REFRESH。
-// 空值归一化为 REFRESH（与核心 SDK 一致）；其余取值构造期以 InvalidStaleValueBehavior 拒绝。
-//
-// 注意：核心 SDK 的 staleValueBehavior 配置项只作用于其**自身** token 缓存，不会传导到
-// 适配层的 PAM 凭证缓存——核心 SDK v0.1.0-beta.1 未暴露读取该字段的包级 API
-// （只有已 Deprecated 的 GetInstance().GetConfig()）。需要非默认策略时显式用本选项设置。
-// 详见 README「配置生效范围」。
+// WithFailureMode controls refresh failures while a cached credential is still valid.
+// If WithStaleValueBehavior is also supplied, the last option takes precedence.
+func WithFailureMode(mode enums.FailureMode) CredentialsProviderOption {
+	return func(c *credentialsProviderConfig) {
+		c.failureMode = &mode
+		c.staleValueBehavior = ""
+	}
+}
+
+// WithStaleValueBehavior selects the legacy BLOCK, ALLOW, or REFRESH cache policy.
+// An empty value selects REFRESH. WithFailureMode can override this option.
 func WithStaleValueBehavior(behavior enums.StaleValueBehavior) CredentialsProviderOption {
 	return func(c *credentialsProviderConfig) {
 		c.staleValueBehavior = behavior
+		c.failureMode = nil
 	}
 }
 
@@ -169,10 +190,8 @@ func withUnsafeIgnoreSSLCert(skip bool) CredentialsProviderOption {
 	}
 }
 
-// NewIDaaSPamTencentCloudCredentialsProvider 按 functional options 创建凭证提供者。
-//
-// roleArn / oidcTokenProvider / idaasInstanceId / developerApiEndpoint 均为必填，
-// 缺失即返回 InvalidParameter，避免空值进入下游 URL 构造后才在运行期暴露。
+// NewIDaaSPamTencentCloudCredentialsProvider creates a provider for an explicit PAM
+// endpoint, instance ID and role. Supply the identity with WithCredentialProvider or WithOidcTokenProvider.
 func NewIDaaSPamTencentCloudCredentialsProvider(opts ...CredentialsProviderOption) (*IDaaSPamTencentCloudCredentialsProvider, error) {
 	return newTencentCloudCredentialsProvider(applyCredentialsProviderOptions(opts))
 }
@@ -189,23 +208,38 @@ func applyCredentialsProviderOptions(opts []CredentialsProviderOption) *credenti
 }
 
 func newTencentCloudCredentialsProvider(cfg *credentialsProviderConfig) (*IDaaSPamTencentCloudCredentialsProvider, error) {
+	if cfg.failureMode != nil && *cfg.failureMode != enums.FailureModeStrict && *cfg.failureMode != enums.FailureModeLenient {
+		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, "failureMode must be STRICT or LENIENT", nil)
+	}
 	const minDurationSeconds, maxDurationSeconds = 900, 43200
 	if cfg.durationSeconds != nil && (*cfg.durationSeconds < minDurationSeconds || *cfg.durationSeconds > maxDurationSeconds) {
 		message := fmt.Sprintf("durationSeconds must be between %d and %d, got %d",
 			minDurationSeconds, maxDurationSeconds, *cfg.durationSeconds)
-		return nil, sdkerrors.NewCredentialError(adapterconstants.InvalidParameter, message, nil)
+		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, message, nil)
 	}
 	if cfg.roleArn == "" {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.InvalidParameter, "roleArn cannot be empty", nil)
+		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, "roleArn cannot be empty", nil)
+	}
+	if cfg.oidcTokenProvider == nil && cfg.credentialProvider != nil {
+		cfg.oidcTokenProvider = &oidcTokenAdapter{credProvider: cfg.credentialProvider}
 	}
 	if cfg.oidcTokenProvider == nil {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.InvalidParameter, "oidcTokenProvider cannot be nil", nil)
+		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, "oidcTokenProvider cannot be nil", nil)
 	}
 	if cfg.idaasInstanceId == "" {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.InvalidParameter, "idaasInstanceId cannot be empty", nil)
+		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, "idaasInstanceId cannot be empty", nil)
 	}
 	if cfg.developerApiEndpoint == "" {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.InvalidParameter, "developerApiEndpoint cannot be empty", nil)
+		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, "developerApiEndpoint cannot be empty", nil)
+	}
+	endpoint := strings.TrimRight(util.NormalizeEndpointWithSecurity(cfg.developerApiEndpoint, true), "/")
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, "developerApiEndpoint must be an HTTP(S) endpoint with a host", nil)
+	}
+	if cfg.requireHTTPS && u.Scheme == "http" {
+		return nil, sdkerrors.NewConfigError(sdkconstants.InsecureTLSDisallowed, "HTTP PAM endpoint requires allowInsecureEndpoint in Core configuration", nil)
 	}
 	// 超时区间校验与核心 SDK config 校验同口径：0 = 未设置（回默认值），
 	// 非零值必须落在 [2000,60000]ms。核心 SDK 只兜 <=0，越界的大值此前会被静默接受，
@@ -246,15 +280,16 @@ func newTencentCloudCredentialsProvider(cfg *credentialsProviderConfig) (*IDaaSP
 		connectTimeout:       cfg.connectTimeout,
 		readTimeout:          cfg.readTimeout,
 		idaasInstanceId:      cfg.idaasInstanceId,
-		developerApiEndpoint: cfg.developerApiEndpoint,
+		developerApiEndpoint: endpoint,
 		// PathEscape 防御性转义 instanceId，避免异常输入破坏 URL path 结构。
 		developerApiPath: fmt.Sprintf(adapterconstants.ObtainAccessCredentialPath, url.PathEscape(cfg.idaasInstanceId)),
 		httpClient:       newHTTPClient(cfg),
 	}
 
-	// 核心 SDK v0.1.0-beta.1 起：refreshFunc 接收 context.Context（取消/deadline 透传），
-	// 且 prefetchThreshold 位置参数被移除（预取时机由 StaleTime/PrefetchTime 内部推导）。
 	p.supplier = cache.NewCachedResultSupplier(p.refreshCredential, staleBehavior)
+	if cfg.failureMode != nil {
+		p.supplier.WithTokenPolicy(*cfg.failureMode)
+	}
 
 	return p, nil
 }
@@ -289,36 +324,21 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) GetCredentials() (*domain.Tenc
 	return p.GetCredentialsWithContext(context.Background())
 }
 
-// GetCredentialsWithContext 返回腾讯云临时凭证，并让调用方的 ctx 参与凭证请求的生命周期。
-//
-// ctx 约束的是**等待**：核心 SDK 把刷新与单个请求解耦（一次刷新由 leader 触发、在飞的
-// 并发请求经 singleflight 合并等待），调用方 ctx 取消/超时时本方法立即返回错误，不再干等
-// 刷新完成；在飞的刷新继续执行并把结果写入缓存，供后续请求直接命中。缓存命中、失败降级与
-// 过期 fail-fast 语义与 GetCredentials 完全一致。
-//
-// 关于合并强度的事实边界（勿把"合并"理解成"恰好一次"）：核心 SDK 的 supplier 先在锁外读
-// 缓存、再在锁内登记刷新 leader，两步不原子。冷启动并发首取时，多个 goroutine 都可能在
-// leader 提交后才进入 doRefresh，发现 in-flight 槽已空 → 自己再当一次 leader。实测
-// 16 并发最坏可到 7 次 PAM 调用（理论上界就是并发度：刷新很快时在飞窗口几乎不存在，
-// waitInflight 合并路径基本不命中）。这是**仅发生在冷启动的一次性放大**，结果仍是同一份
-// 有效凭证；稳态（缓存新鲜）并发读是零 PAM 调用，由单测钉死。
-//
-// 降级兜底：刷新失败时 CachedResultSupplier 会返回仍在缓冲期内的旧凭证；但当旧凭证已
-// 真正过期（PAM 持续故障、缓冲耗尽），不再返回过期凭证，而是 fail-fast 返回
-// CredentialExpired —— 否则下游拿到过期凭证只会得到一个难以定位根因的 403。
-//
-// 因此即便把 WithStaleValueBehavior 配成 ALLOW（"宁可拿过期值也不失败"），本方法仍然拒绝
-// 交出已过 Expiration 的凭证——这是适配层的不变量（腾讯云 SDK 拿到过期凭证只会 403，
-// 把失败点前移到可归因的 CredentialExpired 更有用）；BLOCK 则按核心 SDK 语义直接返回
-// 刷新/退避错误，同样不会拿到旧值。
-//
-// ctx 为 nil 时按 context.Background() 处理（兼容上游 SDK 传入 nil ctx 的场景）。
+// GetCredentialsWithContext returns a copy of a valid STS credential. Concurrent
+// callers can share a refresh. Canceling ctx ends this caller's wait while an
+// in-flight refresh can continue. A nil context uses context.Background().
 func (p *IDaaSPamTencentCloudCredentialsProvider) GetCredentialsWithContext(ctx context.Context) (*domain.TencentCloudCredential, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, canceledCredentialRequest(err)
+	}
 	result, err := p.supplier.GetWithContext(ctx)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, canceledCredentialRequest(ctxErr)
+	}
 	// ErrStaleCredentialReturned 是核心 SDK "刷新失败但把过期旧值交回调用方"的降级信号，
 	// 不是硬错误：交给下面的过期校验统一转成 CredentialExpired，保持适配器错误语义稳定。
 	if err != nil && !errors.Is(err, cache.ErrStaleCredentialReturned) {
@@ -355,13 +375,12 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 	//    ctx 交给 provider，使其可取消/限时核心 SDK 内的 Token Endpoint / 元数据服务调用。
 	token, err := p.oidcTokenProvider.GetOidcTokenWithContext(ctx)
 	if err != nil {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.OidcTokenError, "failed to get OIDC token", err)
+		return nil, sdkerrors.NewCredentialError(adapterconstants.OidcTokenError, "failed to get OIDC token", safeCredentialCause(err))
 	}
 	if token == "" {
 		return nil, sdkerrors.NewCredentialError(adapterconstants.OidcTokenError,
 			"OIDC token is empty, check core SDK credential provider configuration", nil)
 	}
-	p.oidcToken.Store(token)
 
 	// 2. 构建 PAM 请求：GET {endpoint}{path}?cloudAccountRoleExternalId={roleArn}
 	queryParams := url.Values{}
@@ -388,7 +407,7 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 	// 3. 执行 HTTP 调用（ExecuteContext 透传 ctx，支持请求级取消与 deadline）。
 	httpResponse, err := p.httpClient.ExecuteContext(ctx, httpRequest)
 	if err != nil {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.HttpError, "failed to call PAM API", err)
+		return nil, sdkerrors.NewCredentialError(adapterconstants.HttpError, "failed to call PAM API", safeCredentialCause(err))
 	}
 
 	// 4. 保留错误分类、业务码与请求 ID，不回显响应体。
@@ -399,7 +418,7 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 	// 5. 解析响应：cloudAccountRoleAccessCredential.tencentCloudStsToken。
 	var responseMap map[string]interface{}
 	if err := json.Unmarshal(httpResponse.Body, &responseMap); err != nil {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.ParseError, "failed to parse PAM response", err)
+		return nil, sdkerrors.NewCredentialError(adapterconstants.ParseError, "failed to parse PAM response", nil)
 	}
 
 	accessCredential, ok := responseMap[adapterconstants.CloudAccountRoleAccessCredential]
@@ -429,7 +448,6 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 	secretId, _ := stsTokenMap[adapterconstants.TencentCloudSecretId].(string)
 	secretKey, _ := stsTokenMap[adapterconstants.TencentCloudSecretKey].(string)
 	tokenStr, _ := stsTokenMap[adapterconstants.TencentCloudToken].(string)
-	expirationStr, _ := stsTokenMap[adapterconstants.TencentCloudExpiration].(string)
 
 	if secretId == "" || secretKey == "" || tokenStr == "" {
 		// 仅说明缺失字段名，不外吐原始 body——2xx 响应体包含已下发的临时凭证，
@@ -448,21 +466,14 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 			fmt.Sprintf("PAM response has empty Tencent Cloud STS fields: %s", strings.Join(missing, ", ")), nil)
 	}
 
-	expiration, err := parseUTCDate(expirationStr)
+	expiration, err := credentialExpiration(accessCredentialMap, stsTokenMap)
 	if err != nil {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.ParseError,
-			fmt.Sprintf("failed to parse expiration date '%s'", expirationStr), err)
+		return nil, err
 	}
 
-	// 6. 计算寿命点。PAM 返回的是绝对过期时间，先换算成以取回时刻为起点的 expiresIn（秒），
-	//    再交给核心 SDK 统一构造 RefreshResult —— StaleTime/PrefetchTime/ExpiresAt（含防惊群
-	//    jitter）与 Java/Python 及核心 SDK 口径一致，适配器不再各自实现一套。
-	//    秒级向下取整只会让 ExpiresAt 略早于真实过期时间（偏安全方向）。
 	now := cache.GetClock().Now()
-	expiresIn := int64(expiration.Sub(now).Seconds())
-	if expiresIn <= 0 {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.CredentialExpired,
-			fmt.Sprintf("PAM returned an already-expired credential (expiration %s)", expirationStr), nil)
+	if !expiration.After(now) {
+		return nil, sdkerrors.NewCredentialError(adapterconstants.ExpiredPamCredential, "PAM returned an already-expired credential", nil)
 	}
 
 	credential := &domain.TencentCloudCredential{
@@ -472,17 +483,27 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 		Expiration: expiration,
 	}
 
-	// NewRefreshResult 的 error 分支在理论路径上不可达：expiresIn 已在上面保证 > 0，
-	// 而其内部把 expiresIn 钳位到 [1, 1 年] 后必为正值。保留这层兜底而不是写成 panic，
-	// 是为了核心 SDK 将来改变钳位区间/校验规则时，适配器仍能返回可归因的错误而不是崩溃。
-	// 注意钳位上界 1 年的副作用：若 PAM 给出超过 1 年的 Expiration，ExpiresAt 会早于凭证
-	// 真实 Expiration（提前刷新，偏安全方向），当前 PAM STS 寿命 <=12h 不会触发。
-	refreshResult, err := cache.NewRefreshResult(credential, now, expiresIn)
+	refreshResult, err := cache.NewRefreshResultWithExpiration(credential, now, expiration)
 	if err != nil {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.ParseError,
-			fmt.Sprintf("failed to build refresh result for credential expiring at %s", expirationStr), err)
+		return nil, sdkerrors.NewCredentialError(adapterconstants.ParseError, "failed to build cached refresh result", nil)
 	}
 	return &refreshResult, nil
+}
+
+func canceledCredentialRequest(cause error) error {
+	return sdkerrors.NewCacheError(sdkconstants.ClientRequestCanceled, "credential request canceled or deadline exceeded", safeCredentialCause(cause))
+}
+
+// safeCredentialCause retains cancellation semantics without exposing upstream diagnostics.
+func safeCredentialCause(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
 }
 
 // parseUTCDate accepts RFC3339 (including fractional seconds) and legacy space-separated dates.
@@ -501,7 +522,7 @@ func parseUTCDate(dateStr string) (time.Time, error) {
 			return t, nil
 		}
 	}
-	return time.Time{}, fmt.Errorf("unable to parse date string: %s", dateStr)
+	return time.Time{}, errors.New("invalid expiration date")
 }
 
 // Close 释放 provider 持有的资源。
@@ -527,13 +548,10 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) GetRoleArn() string {
 	return p.roleArn
 }
 
-// GetOIDCToken 返回最近一次使用的 OIDC Token（仅观测用）。
+// GetOIDCToken returns an empty string.
+//
+// Deprecated: Obtain an access token directly from the configured Core credential provider.
 func (p *IDaaSPamTencentCloudCredentialsProvider) GetOIDCToken() string {
-	if v := p.oidcToken.Load(); v != nil {
-		if s, ok := v.(string); ok {
-			return s
-		}
-	}
 	return ""
 }
 

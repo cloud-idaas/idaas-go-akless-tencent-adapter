@@ -8,16 +8,15 @@
 //	export CLOUD_IDAAS_CONFIG_PATH=/abs/path/client-config.json   # 或把配置放仓库根 cloud_idaas.json
 //	export IDAAS_CLIENT_SECRET='<client 密钥>'                     # 配置里 clientSecretEnvVarName 指向的名字
 //	export TENCENT_CLOUD_ROLE_ARN='qcs::cam::uin/<uin>:roleName/<role>'
-//	go test -tags=integration ./pam/ -run TestIntegration -v -timeout 5m
+//	IDAAS_INTEGRATION=on go test -tags=integration ./pam/ -run TestIntegration -v -timeout 5m
 //
-// 其中 TestIntegration_ConfigWiring 不访问网络，可先单独跑它确认"配置本身对不对"：
+// TestIntegration_ConfigWiring 初始化 Core 并检查配置传递。机器身份会访问配置的 Token 端点：
 //
 //	IDAAS_INTEGRATION=on go test -tags=integration ./pam/ -run TestIntegration_ConfigWiring -v
 package pam
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -31,7 +30,6 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/factory"
 
 	cls "github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/cls/v20201016"
-	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common"
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common/profile"
 )
 
@@ -111,19 +109,6 @@ func findLocalConfigPath() string {
 	return ""
 }
 
-// redact 输出"前缀 + 长度 + SHA256 前 8 位"，可跨行关联又不把凭证原文送进测试日志。
-func redact(s string) string {
-	if s == "" {
-		return "(empty)"
-	}
-	prefix := s
-	if len(prefix) > 4 {
-		prefix = prefix[:4]
-	}
-	sum := sha256.Sum256([]byte(s))
-	return fmt.Sprintf("%s**(len=%d,sha256=%x)", prefix, len(s), sum[:4])
-}
-
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if v != "" {
@@ -142,17 +127,7 @@ func integrationTimeout() time.Duration {
 	return 30 * time.Second
 }
 
-func containsAny(haystack string, needles ...string) bool {
-	for _, n := range needles {
-		if n != "" && strings.Contains(haystack, n) {
-			return true
-		}
-	}
-	return false
-}
-
-// TestIntegration_ConfigWiring 只验证配置到适配器的接线，不访问网络：
-// 可以先单独跑它，确认"配置本身写对了没有"。
+// TestIntegration_ConfigWiring checks adapter settings after Core authenticates the client.
 func TestIntegration_ConfigWiring(t *testing.T) {
 	cfg, roleArn := requireIntegration(t)
 
@@ -188,7 +163,7 @@ func TestIntegration_ConfigWiring(t *testing.T) {
 		t.Errorf("roleArn 不一致：provider=%q want=%q", provider.GetRoleArn(), roleArn)
 	}
 	if provider.GetOIDCToken() != "" {
-		t.Errorf("新建 provider 不应已有 OIDC Token，got %q", provider.GetOIDCToken())
+		t.Fatal("provider exposed the PAM bearer token")
 	}
 }
 
@@ -211,20 +186,19 @@ func TestIntegration_ObtainTencentCredential(t *testing.T) {
 		t.Fatalf("GetCredentialsWithContext 失败：%v", err)
 	}
 	if cred.GetSecretId() == "" || cred.GetSecretKey() == "" || cred.GetToken() == "" {
-		t.Fatalf("PAM 返回的凭证字段不完整：%+v", cred)
+		t.Fatal("PAM 返回的凭证字段不完整")
 	}
 	if !cred.GetExpiration().After(time.Now()) {
 		t.Errorf("PAM 返回的凭证已过期：expiration=%s", cred.GetExpiration())
 	}
-	t.Logf("SecretId=%s SecretKey=%s Token=%s expiration=%s",
-		redact(cred.GetSecretId()), redact(cred.GetSecretKey()), redact(cred.GetToken()), cred.GetExpiration())
+	t.Logf("STS expires at %s", cred.GetExpiration())
 
 	// 直接打印凭证也不得出现明文（脱敏 String 的端到端验证）。
 	if strings.Contains(fmt.Sprintf("%+v", cred), cred.GetSecretKey()) {
 		t.Error("凭证被 fmt 明文打印，String 脱敏失效（见 domain.TencentCloudCredential.String）")
 	}
-	if provider.GetOIDCToken() == "" {
-		t.Error("刷新后应记录最近一次使用的 OIDC Token")
+	if provider.GetOIDCToken() != "" {
+		t.Fatal("provider exposed the PAM bearer token")
 	}
 
 	again, err := provider.GetCredentialsWithContext(ctx)
@@ -254,10 +228,10 @@ func TestIntegration_CallerContextBoundsWait(t *testing.T) {
 	elapsed := time.Since(start)
 
 	if err == nil {
-		t.Fatalf("已取消的 ctx 不应取到凭证，got %+v", cred)
+		t.Fatal("已取消的 ctx 不应取到凭证")
 	}
 	if cred != nil {
-		t.Errorf("已取消的 ctx 却返回了凭证：%+v", cred)
+		t.Error("已取消的 ctx 却返回了凭证")
 	}
 	if elapsed > 5*time.Second {
 		t.Errorf("ctx 取消后仍在干等刷新：耗时 %s", elapsed)
@@ -269,12 +243,8 @@ func TestIntegration_CallerContextBoundsWait(t *testing.T) {
 	}
 }
 
-// TestIntegration_TencentCloudApiProbe 用换来的 STS 真打一次腾讯云接口（CLS DescribeTopics）。
-//
-// 判定口径：只要请求被腾讯云受理并返回业务错误，就证明 akless 凭证 + 签名链路端到端可用，
-// 权限不足（AccessDenied / UnauthorizedOperation 等）视为通过；凭证本身有问题会是另一种形态
-// （InvalidSecretId / InvalidToken / FailedToAuthenticate），判失败；网络层错误无法下结论，判失败。
-// 想跳过：export TENCENT_API_PROBE=off。
+// TestIntegration_TencentCloudApiProbe checks a signed CLS DescribeTopics request.
+// A documented CLS authorization denial is an accepted outcome for a restricted role.
 func TestIntegration_TencentCloudApiProbe(t *testing.T) {
 	if os.Getenv("TENCENT_API_PROBE") == "off" {
 		t.Skip("TENCENT_API_PROBE=off，跳过真实腾讯云接口探测")
@@ -290,9 +260,12 @@ func TestIntegration_TencentCloudApiProbe(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), integrationTimeout())
 	defer cancel()
 
-	cred, err := provider.GetCredentialsWithContext(ctx)
-	if err != nil {
+	if _, err := provider.GetCredentialsWithContext(ctx); err != nil {
 		t.Fatalf("获取凭证失败：%v", err)
+	}
+	cred, err := provider.GetCredential()
+	if err != nil {
+		t.Fatalf("获取腾讯云 SDK 凭证失败：%v", err)
 	}
 
 	region := firstNonEmpty(os.Getenv("TENCENT_CLOUD_REGION"), "ap-guangzhou")
@@ -301,28 +274,20 @@ func TestIntegration_TencentCloudApiProbe(t *testing.T) {
 	clientProfile := profile.NewClientProfile()
 	clientProfile.HttpProfile = httpProfile
 
-	client, err := cls.NewClient(common.NewTokenCredential(cred.GetSecretId(), cred.GetSecretKey(), cred.GetToken()), region, clientProfile)
+	client, err := cls.NewClient(cred, region, clientProfile)
 	if err != nil {
 		t.Fatalf("构建 CLS 客户端失败：%v", err)
 	}
 
-	resp, err := client.DescribeTopics(cls.NewDescribeTopicsRequest())
+	resp, err := client.DescribeTopicsWithContext(ctx, cls.NewDescribeTopicsRequest())
 	if err == nil {
 		t.Logf("CLS DescribeTopics 成功：返回 %d 个 topic（region=%s）", len(resp.Response.Topics), region)
 		return
 	}
 
-	msg := err.Error()
-	switch {
-	case containsAny(msg, "InvalidSecretId", "InvalidToken", "ExpiredToken", "FailedToAuthenticate",
-		"SignatureDoesNotMatch", "InvalidKey", "AuthFailure"):
-		t.Errorf("凭证/签名被腾讯云拒绝，链路有问题：%s", msg)
-	case containsAny(msg, "AccessDenied", "UnauthorizedOperation", "NoPermission", "not authorized",
-		"permission", "denied", "Forbidden"):
-		t.Logf("已通过身份认证、仅被权限策略拒绝 ⇒ akless 链路端到端可用：%s", msg)
-	case containsAny(msg, "dial tcp", "no such host", "connection refused", "i/o timeout", "x509", "TLS"):
-		t.Errorf("没打到腾讯云（网络/传输层问题），无法判定链路：%s", msg)
-	default:
-		t.Logf("腾讯云返回业务错误（身份链路已通，语义请人工确认）：%s", msg)
+	if isCLSAuthorizationDenial(err) {
+		t.Log("CLS 拒绝该角色执行 DescribeTopics")
+		return
 	}
+	t.Fatalf("CLS DescribeTopics 未得到可验证的结果（%T）", err)
 }

@@ -227,15 +227,16 @@ func okBody() *sdkdomain.HttpResponse {
 }
 
 // newProviderWithFakes 构造注入了 fake http + fake oidc 的 provider。
-func newProviderWithFakes(t *testing.T, httpClient *fakeHttpClient, oidc provider.OidcTokenProvider) *IDaaSPamTencentCloudCredentialsProvider {
+func newProviderWithFakes(t *testing.T, httpClient *fakeHttpClient, oidc provider.OidcTokenProvider, options ...CredentialsProviderOption) *IDaaSPamTencentCloudCredentialsProvider {
 	t.Helper()
-	p, err := NewIDaaSPamTencentCloudCredentialsProvider(
+	defaults := []CredentialsProviderOption{
 		WithOidcTokenProvider(oidc),
 		WithDeveloperApiEndpoint("https://pam.example.com"),
 		WithIdaasInstanceId("inst-123"),
 		WithRoleArn("qcs::cam::uin/100000:roleName/demo-role"),
 		WithHttpClient(httpClient),
-	)
+	}
+	p, err := NewIDaaSPamTencentCloudCredentialsProvider(append(defaults, options...)...)
 	if err != nil {
 		t.Fatalf("unexpected constructor error: %v", err)
 	}
@@ -275,7 +276,7 @@ func TestNewIDaaSPamTencentCloudCredentialsProvider_Defaults(t *testing.T) {
 			defaultConnectTimeout, defaultReadTimeout)
 	}
 	if p.GetOIDCToken() != "" {
-		t.Fatalf("GetOIDCToken should be empty before first refresh, got %q", p.GetOIDCToken())
+		t.Fatal("provider exposed the PAM bearer token")
 	}
 	if p.supplier == nil {
 		t.Fatal("supplier not initialised — core SDK CachedResultSupplier wiring missing")
@@ -314,12 +315,12 @@ func TestNewIDaaSPamTencentCloudCredentialsProvider_MissingRequiredParams(t *tes
 			if p != nil {
 				t.Fatal("expected nil provider on invalid config")
 			}
-			var credErr *sdkerrors.CredentialError
-			if !errors.As(err, &credErr) || credErr.Code != adapterconstants.InvalidParameter {
+			var configErr *sdkerrors.ConfigError
+			if !errors.As(err, &configErr) || configErr.Code != adapterconstants.InvalidParameter {
 				t.Fatalf("expected InvalidParameter, got %v", err)
 			}
-			if !strings.Contains(credErr.Message, tt.wantMsg) {
-				t.Fatalf("message = %q, want contains %q", credErr.Message, tt.wantMsg)
+			if !strings.Contains(configErr.Message, tt.wantMsg) {
+				t.Fatalf("message = %q, want contains %q", configErr.Message, tt.wantMsg)
 			}
 		})
 	}
@@ -365,8 +366,8 @@ func TestGetCredentials_Success(t *testing.T) {
 	if got := req.Headers["Accept"]; got != "application/json" {
 		t.Fatalf("Accept = %q, want application/json", got)
 	}
-	if p.GetOIDCToken() != "oidc-token" {
-		t.Fatalf("GetOIDCToken = %q, want oidc-token", p.GetOIDCToken())
+	if p.GetOIDCToken() != "" {
+		t.Fatal("provider exposed the PAM bearer token")
 	}
 }
 
@@ -519,7 +520,7 @@ func TestGetCredentials_ErrorPaths(t *testing.T) {
 			httpFunc: func(context.Context, *sdkdomain.HttpRequest) (*sdkdomain.HttpResponse, error) {
 				return pamResp(http.StatusOK, `{"cloudAccountRoleAccessCredential":{"tencentCloudStsToken":{"tmpSecretId":"id","tmpSecretKey":"key","token":"tok","expiration":"2001-01-01T00:00:00Z"}}}`), nil
 			},
-			wantCode: adapterconstants.CredentialExpired,
+			wantCode: adapterconstants.ExpiredPamCredential,
 		},
 	}
 
@@ -867,11 +868,7 @@ func TestGetCredentials_ConcurrentAccessIsSafe(t *testing.T) {
 	}
 }
 
-// 冷启动并发首取：**不**断言 PAM 调用次数。核心 SDK 的 supplier 先在锁外读缓存、再在锁内
-// 登记刷新 leader，两步不原子；刷新耗时极短时在飞窗口几乎不存在，等待合并路径（waitInflight）
-// 基本不生效，因此调用次数可以远高于 1（本机实测 -count=30 下最高 7 次，理论上界是并发度）。
-// 这里只钉住真正的不变量：每个调用方都拿到可用且有效的凭证、不出现半提交/空值/panic。
-// 冷启动窗口的存在与各语言适配层的口径已在 README「配置生效范围」写明。
+// Every caller in a cold-start burst must receive a valid credential.
 func TestGetCredentials_ColdStartBurstAllCallersSucceed(t *testing.T) {
 	var calls int32
 	httpClient := &fakeHttpClient{handler: func(context.Context, *sdkdomain.HttpRequest) (*sdkdomain.HttpResponse, error) {

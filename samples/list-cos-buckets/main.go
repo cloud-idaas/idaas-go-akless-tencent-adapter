@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/cloud-idaas/idaas-go-akless-tencent-adapter/cosadapter"
 	"github.com/cloud-idaas/idaas-go-akless-tencent-adapter/pam"
 	"github.com/cloud-idaas/idaas-go-core-sdk/factory"
 	"github.com/tencentyun/cos-go-sdk-v5"
@@ -94,16 +95,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("[3/4] 换取凭证失败（耗时 %s）：%v", time.Since(start).Round(time.Millisecond), err)
 	}
-	log.Printf("[3/4] 凭证到手，耗时 %s；SecretId=%s... 过期时间=%s",
-		time.Since(start).Round(time.Millisecond), firstN(cred.SecretId, 6), cred.Expiration)
+	log.Printf("[3/4] 凭证到手，耗时 %s，过期时间=%s", time.Since(start).Round(time.Millisecond), cred.Expiration)
 
 	// 4. Use TencentCloud credential to create TencentCloud client
-	u, _ := url.Parse(fmt.Sprintf("https://cos.%s.myqcloud.com", region()))
-	b := &cos.BaseURL{BucketURL: u}
-	transport := &credentialTransport{provider: provider}
-	client := cos.NewClient(b, &http.Client{Transport: transport, Timeout: cosRequestTimeout})
+	client := newCOSClient(cosadapter.NewTransport(provider, nil))
 
-	log.Printf("[4/4] 调用 COS Service.Get 列举 bucket（endpoint=%s）...", u)
+	log.Printf("[4/4] 调用 COS Service.Get 列举 bucket...")
 	result, _, err := client.Service.Get(context.Background())
 	if err != nil {
 		log.Fatalf("[4/4] 列举 bucket 失败：%v", err)
@@ -115,9 +112,11 @@ func main() {
 	}
 }
 
-func firstN(s string, n int) string {
-	if len(s) <= n {
-		return s
+func newCOSClient(transport http.RoundTripper) *cos.Client {
+	// Service.Get uses ServiceURL, independently of the regional BucketURL.
+	base := &cos.BaseURL{
+		ServiceURL: &url.URL{Scheme: "https", Host: "service.cos.myqcloud.com"},
+		BucketURL:  &url.URL{Scheme: "https", Host: fmt.Sprintf("cos.%s.myqcloud.com", region())},
 	}
-	return s[:n]
+	return cos.NewClient(base, &http.Client{Transport: transport, Timeout: cosRequestTimeout})
 }

@@ -36,6 +36,7 @@ func TestErrorCodesPinned(t *testing.T) {
 		{"PamApiError", PamApiError, "PamApiError"},
 		{"ParseError", ParseError, "ParseError"},
 		{"CredentialExpired", CredentialExpired, "CredentialExpired"},
+		{"ExpiredPamCredential", ExpiredPamCredential, "ExpiredPamCredential"},
 	}
 	for _, c := range cases {
 		if c.got != c.want {

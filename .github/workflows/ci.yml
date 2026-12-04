@@ -50,6 +50,10 @@ jobs:
           go-version: ${{ env.GO_STABLE }}
           cache: true
 
+      - name: Test release tag rules
+        run: sh scripts/test-release-version.sh
+      - name: Test release module contents
+        run: sh scripts/test-verify-release.sh
       - name: Go fmt check
         run: |
           unformatted=$(gofmt -l .)
@@ -72,10 +76,10 @@ jobs:
       - name: Test with coverage
         run: |
           # Measure library coverage separately from sample entry points.
-          go test ./domain/... ./pam/... ./constants/... \
+          go test ./domain/... ./pam/... ./cosadapter/... ./constants/... \
             -race -covermode=atomic \
             -coverprofile=coverage.out \
-            -coverpkg=./domain/...,./pam/...,./constants/...
+            -coverpkg=./domain/...,./pam/...,./cosadapter/...,./constants/...
           go tool cover -func=coverage.out | tail -1
           cov=$(go tool cover -func=coverage.out | tail -1 | awk '{print $NF}' | tr -d '%')
           echo "Total coverage (library packages): ${cov}%"

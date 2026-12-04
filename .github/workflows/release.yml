@@ -36,10 +36,14 @@ jobs:
           go-version: "1.27.4"
           cache: true
 
-      - name: Verify the module resolves at this tag
+      - name: Verify tagged module in a clean consumer
         env:
-          GOWORK: "off"
-        run: go list -m "github.com/cloud-idaas/idaas-go-akless-tencent-adapter@$GITHUB_REF_NAME"
+          GOPROXY: https://proxy.golang.org
+          GONOPROXY: none
+          GOPRIVATE: ""
+          GOSUMDB: sum.golang.org
+          GONOSUMDB: none
+        run: sh scripts/verify-release.sh "$GITHUB_REF_NAME"
 
   release:
     name: Create GitHub Release

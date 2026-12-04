@@ -3,8 +3,6 @@ package pam
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -139,6 +137,13 @@ func TestGetTencentCloudCredentialsProvider_RequiresInitializedFactory(t *testin
 	}
 }
 
+func stubFactoryTokenEndpoint() {
+	//nolint:staticcheck // Core exposes custom transport injection only through the instance API.
+	factory.GetInstance().WithHttpClient(&fakeHttpClient{handler: func(context.Context, *sdkdomain.HttpRequest) (*sdkdomain.HttpResponse, error) {
+		return &sdkdomain.HttpResponse{StatusCode: 200, Body: []byte(`{"access_token":"fixture","token_type":"Bearer","expires_in":3600}`)}, nil
+	}})
+}
+
 // TestGetTencentCloudCredentialsProvider_FactoryMissingEndpoint 覆盖 factory.go 中
 // "工厂已初始化但 developerApiEndpoint/idaasInstanceId 为空"的防御分支。
 //
@@ -153,10 +158,7 @@ func TestGetTencentCloudCredentialsProvider_FactoryMissingEndpoint(t *testing.T)
 	// ClientSecretEnvVarName 指向的环境变量须有值，否则 provider 构造期可能因取不到 secret 报错，
 	// 把错误路径岔到别处。这里给一个 dummy 值，确保走到 endpoint 空校验分支。
 	t.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "dummy-secret-for-empty-endpoint-branch")
-	//nolint:staticcheck // Core exposes custom transport injection only through the instance API.
-	factory.GetInstance().WithHttpClient(&fakeHttpClient{handler: func(context.Context, *sdkdomain.HttpRequest) (*sdkdomain.HttpResponse, error) {
-		return &sdkdomain.HttpResponse{StatusCode: 200, Body: []byte(`{"access_token":"fixture","token_type":"Bearer","expires_in":3600}`)}, nil
-	}})
+	stubFactoryTokenEndpoint()
 
 	// 最小可过校验配置（对齐 core SDK factory.validTestConfig），故意不设 DeveloperApiEndpoint。
 	cfg := &idaasconfig.IDaaSClientConfig{
@@ -206,10 +208,7 @@ func TestGetTencentCloudCredentialsProviderWithOptionsSendsDuration(t *testing.T
 	factory.Reset()
 	t.Cleanup(factory.Reset)
 	t.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "fixture-secret")
-	//nolint:staticcheck // Core exposes custom transport injection only through the instance API.
-	factory.GetInstance().WithHttpClient(&fakeHttpClient{handler: func(context.Context, *sdkdomain.HttpRequest) (*sdkdomain.HttpResponse, error) {
-		return &sdkdomain.HttpResponse{StatusCode: 200, Body: []byte(`{"access_token":"fixture","token_type":"Bearer","expires_in":3600}`)}, nil
-	}})
+	stubFactoryTokenEndpoint()
 	cfg := &idaasconfig.IDaaSClientConfig{
 		ClientId:             "test_client_id",
 		InstanceId:           "test_instance_id",
@@ -257,16 +256,29 @@ func TestGetTencentCloudCredentialsProviderWithOptionsSendsDuration(t *testing.T
 	}
 	defer otherProvider.Close()
 
+	explicit := &stubCredentialProvider{cred: &fakeCredential{accessToken: "other-instance-fixture"}}
+	withCore, err := GetTencentCloudCredentialsProviderWithOptions(role,
+		WithIdaasInstanceId("other-instance"), WithCredentialProvider(explicit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer withCore.Close()
+	if token, err := withCore.oidcTokenProvider.GetOidcToken(); err != nil || token != "other-instance-fixture" {
+		t.Fatal("the factory did not select the explicit credential source for the other instance")
+	}
+	if _, err := GetTencentCloudCredentialsProviderWithOptions(role, WithIdaasInstanceId("other-instance"), WithCredentialProvider(nil)); err == nil {
+		t.Fatal("switching instances with a nil credential source must fail")
+	}
+
 	body := pamSuccessBody(time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
 	requests := make(chan string, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests <- r.URL.Query().Get("durationSeconds")
-		_, _ = w.Write(body)
-	}))
-	defer server.Close()
+	client := &fakeHttpClient{handler: func(_ context.Context, r *sdkdomain.HttpRequest) (*sdkdomain.HttpResponse, error) {
+		requests <- r.QueryParams.Get("durationSeconds")
+		return &sdkdomain.HttpResponse{StatusCode: 200, Body: body}, nil
+	}}
 	p, err := GetTencentCloudCredentialsProviderWithOptions(role,
 		WithOidcTokenProvider(&fakeOidcTokenProvider{token: "oidc"}),
-		WithDeveloperApiEndpoint(server.URL), WithDurationSeconds(1800))
+		WithHttpClient(client), WithDurationSeconds(1800))
 	if err != nil {
 		t.Fatal(err)
 	}

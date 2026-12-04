@@ -13,6 +13,3 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-
-This product embeds credentials issued by Tencent Cloud STS. Those credentials are
-short-lived secrets and are never written to disk by this adapter.

@@ -32,6 +32,10 @@ func TestPamErrorContract(t *testing.T) {
 			if tc.name == "empty header" {
 				wantID = "req-body"
 			}
+			var legacy *sdkerrors.CredentialError
+			if !errors.As(err, &legacy) || legacy.ErrorCode() != "PamApiError" || legacy.RequestId() != wantID {
+				t.Fatal("legacy PAM error classification must remain available through errors.As")
+			}
 			if tc.status >= 500 {
 				var typed *sdkerrors.ServerError
 				if !errors.As(err, &typed) {

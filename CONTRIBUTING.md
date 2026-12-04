@@ -33,15 +33,16 @@ go vet -tags=integration ./...
 
 # 3. Unit tests. CI gates coverage at >= 80% over the library packages
 #    (samples/ are standalone main programs and are excluded from the gate).
-go test ./domain/... ./pam/... ./constants/... -race -covermode=atomic \
-  -coverprofile=coverage.out -coverpkg=./domain/...,./pam/...,./constants/...
+go test ./domain/... ./pam/... ./cosadapter/... ./constants/... -race -covermode=atomic \
+  -coverprofile=coverage.out -coverpkg=./domain/...,./pam/...,./cosadapter/...,./constants/...
 go tool cover -func=coverage.out | tail -1
 
 # 4. Everything must still build, samples included
 go build ./...
 
-# 5. Vulnerability scan (CI runs this in a separate job on the latest toolchain)
-go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+# 5. Check release tags and use the vulnerability scanner version pinned by CI
+sh scripts/test-release-version.sh
+go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 ```
 
 ### Integration tests (opt-in)
@@ -51,12 +52,15 @@ go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 (optionally) a real Tencent Cloud API, so it never runs in CI.
 
 ```bash
+# Offline factory policy check with synthetic credentials
+go test ./pam -run '^TestFactoryEndpointAndCredentialSourcePolicy$'
+
 # Config: copy samples/cloud_idaas.json to <repo root>/cloud_idaas.json and fill in your own
 # instance, or export CLOUD_IDAAS_CONFIG_PATH=/abs/path/client-config.json
 export IDAAS_CLIENT_SECRET='<client secret>'                    # name comes from clientSecretEnvVarName
 export TENCENT_CLOUD_ROLE_ARN='qcs::cam::uin/<uin>:roleName/<role>'   # role external id configured in PAM
 
-# Wiring check (no network)
+# Check the configured factory and adapter. Core contacts the Token endpoint.
 IDAAS_INTEGRATION=on go test -tags=integration ./pam/ -run TestIntegration_ConfigWiring -v
 
 # Full chain (OIDC token -> PAM -> STS -> live CLS probe)
@@ -68,7 +72,9 @@ IDAAS_INTEGRATION=on TENCENT_API_PROBE=off go test -tags=integration ./pam/ -run
 
 **Never commit real credentials or a real tenant configuration.** The repo-root
 `cloud_idaas.json`, `*.local.json`, `client-config.json` and `.env*` are git-ignored;
-test logs only ever print `redact()` summaries (4-char prefix + length + SHA-256 prefix).
+credential values must stay out of test output.
+
+The CLS probe accepts a successful DescribeTopics response or a CLS authorization denial with a request ID. Other failures fail the probe.
 
 ## Coding standards
 
@@ -76,26 +82,20 @@ test logs only ever print `redact()` summaries (4-char prefix + length + SHA-256
   CHANGELOG entry. In particular avoid `log/slog` (Go 1.21), the builtins `min`/`max`
   (Go 1.21), `errors.Join` (Go 1.20) and `atomic.Pointer[T]` (Go 1.19); use local helpers and the
   Core SDK abstractions instead.
-- **Cross-language wire contract.** The PAM request path, the `cloudAccountRoleExternalId` query
-  parameter, the response field keys (`cloudAccountRoleAccessCredential` → `tencentCloudStsToken`
-  → `tmpSecretId` / `tmpSecretKey` / `token` / `expiration`) and the error-code values are shared
-  with the other adapters. They are pinned in [`constants/constants_test.go`](constants/constants_test.go).
-  Changing any value is a breaking protocol change: coordinate across languages and confirm it
-  against the PAM service.
+- **Compatibility.** Check PAM request paths, query parameters and response fields against
+  the service contract. When changing SDK error codes, coordinate with the other language
+  maintainers and document migration for callers. Run the [contract tests](constants/constants_test.go).
 - **Credential lifetime.** Cache behaviour follows the Core SDK's dual time-point model
   (background prefetch, synchronous refresh near expiry, bounded stale degradation). Any change
-  to expiry / `staleIfError` handling must keep "never hand an expired credential to a downstream
-  SDK without saying so" true — that path fails with `CredentialExpired`, not with a 403.
+  to expiry handling must reject credentials past their effective deadline. The legacy `BLOCK` policy propagates the refresh error.
 - **Context.** Every blocking call takes the caller's `context.Context`; cancellation must return
   promptly (`ClientRequestCanceled`) while the in-flight refresh still completes for later callers.
-- **No secrets in errors or logs.** Error messages name *missing fields*; they never embed the raw
-  PAM response body (bodies are truncated) or credential values. `fmt`-printing a credential stays
-  redacted — covered by a test.
+- **No secrets in errors or logs.** Report field names and error codes. `TencentCloudCredential` formatting includes only expiration. Keep credential values and raw responses out of diagnostics.
 - **Functional options.** New configuration is added as a `With*` option on
   `NewIDaaSPamTencentCloudCredentialsProvider` and surfaced through the convenience entry point
-  `GetTencentCloudCredentialsProvider(roleArn)`, mirroring the Java `Builder` / Python
+  `GetTencentCloudCredentialsProviderWithOptions(roleArn, options...)`, mirroring the Java `Builder` / Python
   keyword-argument style. Keep the factory's process-wide `Init` / `Reset` semantics intact.
-- **Compile-time interface assertions.** Keep `var _ common.CredentialsProvider = (*T)(nil)` (and
+- **Compile-time interface assertions.** Keep `var _ common.Provider = (*T)(nil)` (and
   the COS adapter assertion) so an upstream signature change fails at build time.
 - **Comments.** Keep the existing bilingual style: Chinese for behaviour rationale, English for
   exported API docs.
@@ -113,14 +113,15 @@ test logs only ever print `redact()` summaries (4-char prefix + length + SHA-256
 
 ## Releases
 
-Publish the Core version required by `go.mod` first. Then update and review
-`go.sum`, pass CI on the final revision, and verify independent installation
-with `GOWORK=off` and no local replacements. From a clean clone of the public
-repository, tag the verified public commit with an approved annotated
-`vMAJOR.MINOR.PATCH[-prerelease]` tag and push it to trigger
-[Release](.github/workflows/release.yml). The workflow validates the tag,
-verifies the module and marks prerelease tags accordingly. Verify the published
-module from a clean consumer before announcing it; never move a published tag.
+Publish the Core version required by `go.mod` and review its checksums. Run CI on the public commit intended for release. From its clean checkout, validate the approved canonical Go module tag and push only that annotated tag:
+
+```sh
+sh scripts/release-version.sh "$version"
+git tag -a "$version" "$revision" -m "$version"
+git push origin "refs/tags/$version"
+```
+
+Use `v0.x.y` or `v1.x.y`, optionally with a prerelease suffix such as `-beta.1`. Go rewrites tags containing `+build` metadata. The [release workflow](.github/workflows/release.yml) reruns CI, checks the exact version and the Go module checksum of the checked-out commit using a fresh consumer module and an empty download cache, builds the public packages and creates the GitHub Release. A prerelease suffix marks the Release as a prerelease. Fix an already published version with a new tag.
 
 ## Security disclosures
 

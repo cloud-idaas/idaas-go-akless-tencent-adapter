@@ -1,4 +1,4 @@
-package main
+package cosadapter
 
 import (
 	"context"
@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -14,7 +13,11 @@ import (
 
 	"github.com/cloud-idaas/idaas-go-akless-tencent-adapter/pam"
 	"github.com/cloud-idaas/idaas-go-core-sdk/cache"
+	"github.com/cloud-idaas/idaas-go-core-sdk/config"
 	sdkdomain "github.com/cloud-idaas/idaas-go-core-sdk/domain"
+	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
+	"github.com/cloud-idaas/idaas-go-core-sdk/factory"
+	"github.com/tencentyun/cos-go-sdk-v5"
 )
 
 type transportClock struct {
@@ -47,7 +50,7 @@ func (f pamHTTP) Post(string, map[string]string, interface{}) (*sdkdomain.HttpRe
 	return f.fn()
 }
 
-func testTransport(t *testing.T, base http.RoundTripper, failRefresh bool) (*credentialTransport, *transportClock) {
+func testTransport(t *testing.T, base http.RoundTripper, failRefresh bool) (*Transport, *transportClock) {
 	t.Helper()
 	clock := &transportClock{now: time.Now().UTC().Truncate(time.Second)}
 	previous := cache.GetClock()
@@ -74,7 +77,7 @@ func testTransport(t *testing.T, base http.RoundTripper, failRefresh bool) (*cre
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = provider.Close() })
-	return &credentialTransport{provider: provider, transport: base}, clock
+	return NewTransport(provider, base), clock
 }
 
 func TestCredentialTransportRotatesBeforeFiveMinutes(t *testing.T) {
@@ -166,21 +169,93 @@ func TestCredentialTransportCanceledRequest(t *testing.T) {
 }
 
 func TestCredentialTransportDefaultTransport(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Cos-Security-Token") != "first-token" || r.Header.Get("Authorization") == "" {
-			t.Error("missing signed credential")
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer server.Close()
 	transport, _ := testTransport(t, nil, false)
-	request, _ := http.NewRequest("GET", server.URL, nil)
-	response, err := transport.RoundTrip(request)
+	if transport.base != http.DefaultTransport {
+		t.Fatal("expected default transport")
+	}
+}
+
+func TestCOSRejectsInsecureAndRedirectedRequestsBeforeSigning(t *testing.T) {
+	downstream := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Error("rejected COS request reached transport")
+		return nil, nil
+	})
+	transport, _ := testTransport(t, downstream, false)
+	previous, _ := http.NewRequest("GET", "https://trusted.example.com/", nil)
+	for _, target := range []string{"http://trusted.example.com/", "https://user@trusted.example.com/", "https://other.example.com/"} {
+		request, _ := http.NewRequest("GET", target, nil)
+		request.Response = &http.Response{Request: previous}
+		if response, err := transport.RoundTrip(request); response != nil || err == nil {
+			t.Error("accepted unsafe COS destination")
+		}
+	}
+}
+
+func TestCOSCredentialGetterRotatesAndExpires(t *testing.T) {
+	transport, clock := testTransport(t, nil, true)
+	id, key, token, err := transport.GetCredential()
+	if err != nil || id != "first-id" || key != "first-key" || token != "first-token" {
+		t.Fatal("COS credential lookup returned the wrong tuple")
+	}
+	clock.advance(3 * time.Minute)
+	id, key, token, err = transport.GetCredential()
+	if err == nil || id != "" || key != "" || token != "" {
+		t.Fatal("COS credential lookup returned stale values")
+	}
+}
+
+func TestCOSRejectsOfficialDefaultServiceURL(t *testing.T) {
+	transport, _ := testTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("HTTP service endpoint reached downstream transport")
+		return nil, nil
+	}), false)
+	client := cos.NewClient(&cos.BaseURL{}, &http.Client{Transport: transport})
+	if _, _, err := client.Service.Get(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("expected HTTPS error from service request, got %v", err)
+	}
+}
+
+func TestCOSFactoryRequiresInitializedCore(t *testing.T) {
+	factory.Reset()
+	t.Cleanup(factory.Reset)
+	if transport, err := GetTencentCloudCOSCredentialsProvider("role"); err == nil || transport != nil {
+		t.Fatal("expected Core initialization error")
+	}
+	t.Setenv("COS_TEST_CLIENT_SECRET", "fixture")
+	factory.GetInstance().WithHttpClient(pamHTTP{fn: func() (*sdkdomain.HttpResponse, error) {
+		return &sdkdomain.HttpResponse{StatusCode: 200, Body: []byte(`{"access_token":"fixture","token_type":"Bearer","expires_in":3600}`)}, nil
+	}})
+	err := factory.InitWithConfig(&config.IDaaSClientConfig{
+		ClientId: "test-client", InstanceId: "test-instance", Scope: "api://example.test|read",
+		IssuerEndpoint: "https://example.test/oauth2", TokenEndpoint: "https://example.test/oauth2/token",
+		DeveloperApiEndpoint: "https://pam.example.test",
+		AuthnConfiguration: &config.IdentityAuthenticationConfiguration{
+			AuthnMethod: enums.TokenAuthnMethodClientSecretPost, IdentityType: enums.AuthenticationIdentityClient,
+			ClientSecretEnvVarName: "COS_TEST_CLIENT_SECRET",
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusNoContent {
-		t.Fatalf("status %d", response.StatusCode)
+	transport, err := GetTencentCloudCOSCredentialsProvider("role", pam.WithDurationSeconds(1800))
+	if err != nil || transport == nil {
+		t.Fatalf("failed to construct COS transport from Core factory: %v", err)
+	}
+	if err := transport.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCOSMissingProvider(t *testing.T) {
+	transport := NewTransport(nil, nil)
+	request, _ := http.NewRequest("GET", "https://cos.example.com/", nil)
+	if _, err := transport.RoundTrip(request); !errors.Is(err, errMissingProvider) {
+		t.Fatal("missing COS provider did not stop signing")
+	}
+	if _, _, _, err := transport.GetCredential(); !errors.Is(err, errMissingProvider) {
+		t.Fatal("missing COS provider did not stop credential lookup")
+	}
+	if err := transport.Close(); !errors.Is(err, errMissingProvider) {
+		t.Fatal("missing COS provider did not return an error on close")
 	}
 }

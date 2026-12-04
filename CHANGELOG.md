@@ -7,20 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Supply a Core credential provider with `WithCredentialProvider`.
+- Add `cosadapter.Transport.PresignURL` for HTTPS object URLs with a signature lifetime bounded by the signing STS credential.
+- Add a CLS example that bounds both PAM acquisition and the cloud request with one context.
+
 ### Fixed
 
+- Handle an already-expired credential in a successful PAM response using `ExpiredPamCredential` (previously `CredentialExpired`).
+- Core-backed factories require HTTPS by default and an explicit credential source when switching IDaaS instances. Passing only a nil source returns a configuration error.
+- Honor canceled credential requests even when the STS cache is warm.
 - Fetch current provider credentials before each COS signature instead of synchronizing a static tuple every five minutes; add rotation and concurrency regression tests.
-- Preserve typed PAM errors, service codes and request IDs without including response contents in errors.
+- Expose typed PAM client and server errors with their service codes and request IDs. Keep a `CredentialError` (`PamApiError`) in the error chain for existing `errors.As` handlers.
 - Correct date-parser and request-capture comments, and test sample transports in CI.
-- Complete published Core v0.1.0-beta.2 checksums for independent builds.
 
 - Identify direct PAM requests with both the Core SDK and this adapter's repository names and independent module versions. Inherit Core User-Agent diagnostic settings in convenience factories and snapshot validated metadata for explicit/custom HTTP paths via `WithUserAgentConfiguration`; hostname opt-out now applies to adapter requests as well.
 
 ### Dependency upgrade
 
-- Upgrade the Core SDK dependency to the published `v0.1.0-beta.2` version.
-- The COS sample obtains a valid STS snapshot before each request is signed,
-  using the adapter cache in place of periodic transport credential updates.
+- Upgrade the required `idaas-go-core-sdk` version to `v0.1.0-beta.4`.
+- `GetOIDCToken()` is deprecated and returns an empty string. Obtain tokens directly from the configured Core credential provider when needed.
+- The provider implements Tencent Cloud `common.Provider`. `cosadapter` signs each COS request with a current credential snapshot. `WithFailureMode` configures STS refresh failures, and PAM and STS deadlines bound credential validity. Missing required constructor options return Core `ConfigError`.
+- `TencentCloudCredential.String` and `GoString` now include only the expiration time.
 
 ## [0.1.0-beta.1] - 2026-10-27
 
@@ -39,7 +48,7 @@ interface changes, credential caching, context support and configuration propaga
   result supplier. Idempotent; the provider remains usable.
 - `pam/integration_test.go` — real-environment suite behind the `integration` build tag
   (this repo had none), gated by `IDAAS_INTEGRATION=on` and skipped by `go test ./...`:
-  `TestIntegration_ConfigWiring` (no network — asserts the bare-host endpoint is normalized to
+  `TestIntegration_ConfigWiring` (initializes Core and checks that the endpoint is normalized to
   `https://` and that `httpConfiguration` timeouts reach the adapter),
   `TestIntegration_ObtainTencentCredential` (OIDC token → PAM → STS, field completeness,
   cache hit on the second call), `TestIntegration_CallerContextBoundsWait`, and

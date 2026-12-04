@@ -24,8 +24,10 @@ func pamAPIError(response *sdkdomain.HttpResponse) error {
 		}
 	}
 	message := fmt.Sprintf("PAM API returned status %d", response.StatusCode)
+	// Older consumers match all PAM HTTP failures as CredentialError(PamApiError).
+	legacy := sdkerrors.NewCredentialError("PamApiError", "PAM credential request failed", nil).WithRequestId(requestID)
 	if response.StatusCode >= 500 {
-		return sdkerrors.NewServerError(code, message, response.StatusCode, nil).WithRequestId(requestID)
+		return sdkerrors.NewServerError(code, message, response.StatusCode, legacy).WithRequestId(requestID)
 	}
-	return sdkerrors.NewClientError(code, message, nil).WithRequestId(requestID)
+	return sdkerrors.NewClientError(code, message, legacy).WithRequestId(requestID)
 }

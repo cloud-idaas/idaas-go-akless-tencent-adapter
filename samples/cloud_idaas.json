@@ -3,7 +3,7 @@
   "clientId": "your-client-id",
   "issuer": "https://your-idaas-instance.aliyunidaas.com/api/v2/<authorizationServerId>/oauth2",
   "tokenEndpoint": "https://your-idaas-instance.aliyunidaas.com/api/v2/<authorizationServerId>/oauth2/token",
-  "scope": "urn:cloud:idaas:pam|cloud_account_role:obtain_access_credential urn:cloud:idaas:pam|credential:obtain",
+  "scope": "urn:cloud:idaas:pam|.all",
   "developerApiEndpoint": "eiam-developerapi.<region>.aliyuncs.com",
   "authnConfiguration": {
     "identityType": "CLIENT",

@@ -56,8 +56,8 @@ func TestTencentCloudCredential_StringRedactsSecrets(t *testing.T) {
 	for _, form := range []string{"%v", "%+v", "%s", "%#v"} {
 		out := fmt.Sprintf(form, c)
 		assertNoSecretPlaintext(t, form, out, c)
-		if !strings.Contains(out, "len=") {
-			t.Fatalf("form %s: output should carry redaction markers, got %s", form, out)
+		if strings.Contains(out, c.SecretId[:4]) || strings.Contains(out, c.SecretKey[:4]) || strings.Contains(out, c.Token[:4]) {
+			t.Fatalf("form %s exposes a credential prefix", form)
 		}
 	}
 
@@ -84,8 +84,7 @@ func TestTencentCloudCredential_PointerDerefStillRedacts(t *testing.T) {
 	assertNoSecretPlaintext(t, "*deref", out, *c)
 }
 
-// 短值（长度 <= 脱敏前缀阈值）不得保留任何明文前缀，也不暴露摘要，
-// 避免短 key 空间被穷举还原（核心 SDK logger.Redact 的同款约束）。
+// Short credential values are omitted from diagnostics too.
 func TestTencentCloudCredential_ShortValuesFullyRedacted(t *testing.T) {
 	c := TencentCloudCredential{SecretId: "ab", SecretKey: "cd", Token: "ef"}
 	out := fmt.Sprintf("%v", c)

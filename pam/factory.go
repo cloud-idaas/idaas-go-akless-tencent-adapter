@@ -1,11 +1,13 @@
 package pam
 
 import (
+	"context"
+	"errors"
+	"reflect"
 	"strings"
 
-	"context"
-
 	adapterconstants "github.com/cloud-idaas/idaas-go-akless-tencent-adapter/constants"
+	sdkconstants "github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/factory"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
@@ -40,6 +42,9 @@ func (a *oidcTokenAdapter) GetOidcTokenWithContext(ctx context.Context) (string,
 	if err != nil {
 		return "", err
 	}
+	if nonNilCredential(cred) == nil {
+		return "", errors.New("Core credential provider returned no credential")
+	}
 	return cred.GetAccessToken(), nil
 }
 
@@ -61,7 +66,7 @@ func GetTencentCloudCredentialsProvider(roleArn string) (*IDaaSPamTencentCloudCr
 
 // GetTencentCloudCredentialsProviderWithOptions 使用已初始化的 Core SDK 工厂作为配置来源。
 // options 在 Core 配置和 roleArn 之后应用，可补齐端点或覆盖默认值。WithDurationSeconds 可指定 STS 有效期。
-// 如需切换 IDaaS 实例，请同时通过 WithOidcTokenProvider 提供该实例的 token provider。
+// 显式 HTTP 需 Core 配置 allowInsecureEndpoint。覆盖实例时须传入目标实例的凭据来源。
 // 无需 Core 工厂时，使用 NewIDaaSPamTencentCloudCredentialsProvider。
 func GetTencentCloudCredentialsProviderWithOptions(roleArn string, options ...CredentialsProviderOption) (*IDaaSPamTencentCloudCredentialsProvider, error) {
 	credProvider, err := factory.GetIDaaSCredentialProvider()
@@ -69,16 +74,18 @@ func GetTencentCloudCredentialsProviderWithOptions(roleArn string, options ...Cr
 		return nil, err
 	}
 
-	endpoint := factory.GetDeveloperApiEndpoint()
-	instanceId := factory.GetIDaaSInstanceId()
+	coreConfig := factory.GetInstance().GetConfig()
+	if coreConfig == nil {
+		return nil, sdkerrors.NewConfigError(sdkconstants.IDaaSCredentialProviderFactoryNotInit, "Core factory configuration is unavailable", nil)
+	}
+	endpoint := coreConfig.DeveloperApiEndpoint
+	instanceId := coreConfig.InstanceId
 
-	coreTokenProvider := &oidcTokenAdapter{credProvider: credProvider}
 	opts := []CredentialsProviderOption{
-		WithOidcTokenProvider(coreTokenProvider),
 		WithDeveloperApiEndpoint(endpoint),
 		WithIdaasInstanceId(instanceId),
 		WithRoleArn(roleArn),
-		WithUserAgentConfiguration(factory.GetHttpConfig()),
+		WithUserAgentConfiguration(coreConfig.HttpConfiguration),
 	}
 
 	// 租户级 httpConfiguration 一并透传：超时与 unsafeIgnoreSslCert 此前只作用于核心 SDK
@@ -89,7 +96,7 @@ func GetTencentCloudCredentialsProviderWithOptions(roleArn string, options ...Cr
 	// unsafeIgnoreSslCert 只在便捷入口这一条链路透传，且不构成绕过：宿主
 	// factory.WithTLSEnforcement() 时该值 true 会在 Initialize 阶段被硬拒
 	// （InsecureTLSDisallowed），走到这里时必然是 false；适配器不对外提供跳过校验的选项。
-	if hc := factory.GetHttpConfig(); hc != nil {
+	if hc := coreConfig.HttpConfiguration; hc != nil {
 		opts = append(opts,
 			WithConnectTimeout(hc.ConnectTimeout),
 			WithReadTimeout(hc.ReadTimeout),
@@ -105,6 +112,7 @@ func GetTencentCloudCredentialsProviderWithOptions(roleArn string, options ...Cr
 	//     同样无 getter。需要 akless 段链路连续，请用 WithHttpClient 传入
 	//     sdkhttp.NewDefaultHttpClient(...).WithTracePropagator(p) 自建客户端。
 	cfg := applyCredentialsProviderOptions(append(opts, options...))
+	cfg.requireHTTPS = !coreConfig.AllowInsecureEndpoint
 	if cfg.developerApiEndpoint == "" || cfg.idaasInstanceId == "" {
 		if len(options) == 0 {
 			return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter,
@@ -129,9 +137,24 @@ func GetTencentCloudCredentialsProviderWithOptions(roleArn string, options ...Cr
 		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter,
 			"missing configuration after applying factory options: "+strings.Join(messages, "; "), nil)
 	}
-	if instanceId != "" && cfg.idaasInstanceId != instanceId && cfg.oidcTokenProvider == coreTokenProvider {
-		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter,
-			"changing idaasInstanceId requires WithOidcTokenProvider for that IDaaS instance", nil)
+	if !cfg.credentialSourceSet {
+		if instanceId != "" && cfg.idaasInstanceId != instanceId {
+			return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, "changing idaasInstanceId requires WithOidcTokenProvider or WithCredentialProvider for the target instance", nil)
+		}
+		cfg.credentialProvider = credProvider
 	}
 	return newTencentCloudCredentialsProvider(cfg)
+}
+
+// Normalize interfaces containing a typed nil before using a source or its result.
+func nonNilCredential[T any](source T) T {
+	value := reflect.ValueOf(source)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		if value.IsNil() {
+			var zero T
+			return zero
+		}
+	}
+	return source
 }
