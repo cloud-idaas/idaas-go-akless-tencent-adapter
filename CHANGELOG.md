@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Inherit the Core proxy snapshot for PAM requests and add `WithUseHttpsProxy` and
+  `WithHttpsProxy` to override it. When a custom Core transport provides no snapshot,
+  the default PAM client uses the environment proxy settings if enabled.
+
+### Fixed
+
+- Preserve sanitized proxy, TLS, timeout, and connection errors in credential refresh
+  failures, including when the cached credential has expired.
+- Reject PAM endpoints containing control characters or an explicit port of `0`.
+
+### Dependency upgrade
+
+- Upgrade the required `idaas-go-core-sdk` version to `v0.1.1-beta.0`.
+
+## [0.1.1-beta.0] - 2026-12-04
+
+### Added
+
 - Supply a Core credential provider with `WithCredentialProvider`.
 - Add `cosadapter.Transport.PresignURL` for HTTPS object URLs with a signature lifetime bounded by the signing STS credential.
 - Add a CLS example that bounds both PAM acquisition and the cloud request with one context.

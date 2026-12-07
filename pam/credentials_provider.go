@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -79,6 +80,8 @@ type credentialsProviderConfig struct {
 	httpClient             sdkhttp.HttpClient // WithHttpClient 注入（高级用法/测试打桩）
 	staleValueBehavior     enums.StaleValueBehavior
 	tlsSkipVerify          bool // 仅由便捷入口从核心 SDK 配置透传，不对外暴露开关
+	useHttpsProxy          *bool
+	httpsProxy             *string
 }
 
 // WithDeveloperApiEndpoint accepts a host or an HTTP(S) URL. Bare hosts use HTTPS.
@@ -190,6 +193,23 @@ func withUnsafeIgnoreSSLCert(skip bool) CredentialsProviderOption {
 	}
 }
 
+// WithUseHttpsProxy enables or disables explicit HTTPS proxy routing for PAM HTTPS requests.
+func WithUseHttpsProxy(enabled bool) CredentialsProviderOption {
+	return func(c *credentialsProviderConfig) {
+		c.useHttpsProxy = &enabled
+	}
+}
+
+// WithHttpsProxy sets the proxy URL and enables proxy routing for a non-empty URL.
+// An empty URL selects direct routing. Later options override earlier settings.
+func WithHttpsProxy(proxyURL string) CredentialsProviderOption {
+	return func(c *credentialsProviderConfig) {
+		enabled := proxyURL != ""
+		c.useHttpsProxy = &enabled
+		c.httpsProxy = &proxyURL
+	}
+}
+
 // NewIDaaSPamTencentCloudCredentialsProvider creates a provider for an explicit PAM
 // endpoint, instance ID and role. Supply the identity with WithCredentialProvider or WithOidcTokenProvider.
 func NewIDaaSPamTencentCloudCredentialsProvider(opts ...CredentialsProviderOption) (*IDaaSPamTencentCloudCredentialsProvider, error) {
@@ -229,12 +249,13 @@ func newTencentCloudCredentialsProvider(cfg *credentialsProviderConfig) (*IDaaSP
 	if cfg.idaasInstanceId == "" {
 		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, "idaasInstanceId cannot be empty", nil)
 	}
-	if cfg.developerApiEndpoint == "" {
-		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, "developerApiEndpoint cannot be empty", nil)
+	trimmedEndpoint := strings.Trim(cfg.developerApiEndpoint, " ")
+	if trimmedEndpoint == "" || hasControlChars(trimmedEndpoint) {
+		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, "developerApiEndpoint cannot be empty or contain control characters", nil)
 	}
-	endpoint := strings.TrimRight(util.NormalizeEndpointWithSecurity(cfg.developerApiEndpoint, true), "/")
+	endpoint := strings.TrimRight(util.NormalizeEndpointWithSecurity(trimmedEndpoint, true), "/")
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+	if err != nil || u.Hostname() == "" || u.Port() == "0" || (u.Scheme != "http" && u.Scheme != "https") ||
 		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, sdkerrors.NewConfigError(adapterconstants.InvalidParameter, "developerApiEndpoint must be an HTTP(S) endpoint with a host", nil)
 	}
@@ -272,6 +293,10 @@ func newTencentCloudCredentialsProvider(cfg *credentialsProviderConfig) (*IDaaSP
 	if err != nil {
 		return nil, err
 	}
+	httpClient, err := newHTTPClient(cfg)
+	if err != nil {
+		return nil, err
+	}
 	p := &IDaaSPamTencentCloudCredentialsProvider{
 		userAgent:            userAgent,
 		durationSeconds:      cfg.durationSeconds,
@@ -283,7 +308,7 @@ func newTencentCloudCredentialsProvider(cfg *credentialsProviderConfig) (*IDaaSP
 		developerApiEndpoint: endpoint,
 		// PathEscape 防御性转义 instanceId，避免异常输入破坏 URL path 结构。
 		developerApiPath: fmt.Sprintf(adapterconstants.ObtainAccessCredentialPath, url.PathEscape(cfg.idaasInstanceId)),
-		httpClient:       newHTTPClient(cfg),
+		httpClient:       httpClient,
 	}
 
 	p.supplier = cache.NewCachedResultSupplier(p.refreshCredential, staleBehavior)
@@ -295,12 +320,19 @@ func newTencentCloudCredentialsProvider(cfg *credentialsProviderConfig) (*IDaaSP
 }
 
 // newHTTPClient 解析 HTTP 客户端：优先用注入的（WithHttpClient），否则按核心 SDK
-// factory 同款路径自建默认客户端（超时 + 租户级 TLS 开关一并透传）。
-func newHTTPClient(cfg *credentialsProviderConfig) sdkhttp.HttpClient {
+// factory 同款路径自建默认客户端（超时 + 租户级 TLS 开关 + 代理配置一并透传）。
+func newHTTPClient(cfg *credentialsProviderConfig) (sdkhttp.HttpClient, error) {
 	if cfg.httpClient != nil {
-		return cfg.httpClient
+		return cfg.httpClient, nil
 	}
-	return sdkhttp.NewDefaultHttpClientWithOptions(cfg.connectTimeout, cfg.readTimeout, cfg.tlsSkipVerify)
+	return sdkhttp.NewDefaultHttpClientWithProxy(&config.HttpConfiguration{
+		ConnectTimeout:      cfg.connectTimeout,
+		ReadTimeout:         cfg.readTimeout,
+		UnsafeIgnoreSSLCert: cfg.tlsSkipVerify,
+	}, &config.ProxyConfiguration{
+		UseHttpsProxy: cfg.useHttpsProxy,
+		HttpsProxy:    cfg.httpsProxy,
+	})
 }
 
 // validateTimeout 校验超时取值：0 表示未设置（由核心 SDK 回默认值），
@@ -335,7 +367,7 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) GetCredentialsWithContext(ctx 
 	if err := ctx.Err(); err != nil {
 		return nil, canceledCredentialRequest(err)
 	}
-	result, err := p.supplier.GetWithContext(ctx)
+	result, err := p.supplier.GetWithContextAndCause(ctx)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, canceledCredentialRequest(ctxErr)
 	}
@@ -494,19 +526,184 @@ func canceledCredentialRequest(cause error) error {
 	return sdkerrors.NewCacheError(sdkconstants.ClientRequestCanceled, "credential request canceled or deadline exceeded", safeCredentialCause(cause))
 }
 
-// safeCredentialCause retains cancellation semantics without exposing upstream diagnostics.
+var (
+	safeErrorCodePattern = regexp.MustCompile(`^(?:[A-Za-z][A-Za-z0-9_.-]{0,127}|[3-5][0-9]{2})$`)
+	safeRequestIDPattern = regexp.MustCompile(`^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|req(?:[_-]|(?:pre|daily|zdaily)_)[A-Za-z0-9_-]+)$`)
+)
+
+var safeTransportMessages = map[string]string{
+	sdkconstants.ConnectTimeOut:     "Connect Timeout",
+	sdkconstants.ReadTimeOut:        "Read Timeout",
+	sdkconstants.TlsHandshakeFailed: "TLS handshake or certificate verification failed",
+	sdkconstants.ProxyError:         "Proxy connection or tunnel negotiation failed",
+	sdkconstants.ProxyConnectError:  "Proxy connection timed out",
+	sdkconstants.DnsLookupFailed:    "DNS resolution failed",
+	sdkconstants.ConnectionReset:    "Connection reset by peer",
+	sdkconstants.ConnectionRefused:  "Connection refused",
+	sdkconstants.ConnectError:       "Connection failed",
+	sdkconstants.ResponseTruncated:  "Response body truncated",
+	sdkconstants.ResponseTooLarge:   "Response body exceeded size limit",
+	sdkconstants.InvalidURL:         "Invalid request URL",
+}
+
+// safeCredentialCause retains cancellation semantics and sanitized detached SDK
+// failure classifications without leaking upstream messages, URLs, or credentials.
 func safeCredentialCause(err error) error {
-	switch {
-	case errors.Is(err, context.Canceled):
-		return context.Canceled
-	case errors.Is(err, context.DeadlineExceeded):
-		return context.DeadlineExceeded
+	causes := collectCredentialCauses(err, nil)
+	var sentinelCause error
+	for _, cause := range causes {
+		matcher, hasMatcher := cause.(interface{ Is(error) bool })
+		if cause == context.Canceled || (hasMatcher && matcher.Is(context.Canceled)) {
+			sentinelCause = context.Canceled
+			break
+		}
+		if cause == context.DeadlineExceeded || (hasMatcher && matcher.Is(context.DeadlineExceeded)) {
+			sentinelCause = context.DeadlineExceeded
+		}
+	}
+
+	// An upstream SDK error can wrap backoff without carrying its classification.
+	for _, cause := range causes {
+		if backoff, ok := cause.(*sdkerrors.CacheError); ok && backoff.Code == cache.ErrRefreshInBackoff.Code {
+			return sdkerrors.NewCacheError(cache.ErrRefreshInBackoff.Code, cache.ErrRefreshInBackoff.Message,
+				safeClassifiedCredentialCause(collectCredentialCauses(backoff.Cause, nil), sentinelCause))
+		}
+	}
+	return safeClassifiedCredentialCause(causes, sentinelCause)
+}
+
+// collectCredentialCauses visits both forms of Unwrap in the order used by
+// errors.Is and errors.As. The node limit bounds cyclic or unusually wide trees.
+func collectCredentialCauses(err error, causes []error) []error {
+	const maxCauses = 32
+	if nonNilCredential(err) == nil || len(causes) == maxCauses {
+		return causes
+	}
+	causes = append(causes, err)
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range wrapped.Unwrap() {
+			if len(causes) == maxCauses {
+				break
+			}
+			causes = collectCredentialCauses(child, causes)
+		}
+	case interface{ Unwrap() error }:
+		causes = collectCredentialCauses(wrapped.Unwrap(), causes)
+	}
+	return causes
+}
+
+func safeClassifiedCredentialCause(causes []error, sentinelCause error) error {
+	var fallback *sdkerrors.CredentialError
+	for _, cause := range causes {
+		if sanitized := sanitizeClassifiedSDKError(cause, sentinelCause); sanitized != nil {
+			if credErr, ok := sanitized.(*sdkerrors.CredentialError); ok {
+				if fallback == nil {
+					fallback = credErr
+				}
+			} else {
+				return sanitized
+			}
+		}
+	}
+	if fallback != nil {
+		return fallback
+	}
+	return sentinelCause
+}
+
+func sanitizeClassifiedSDKError(err error, sentinelCause error) error {
+	safeCode := func(raw string, status int, defaultCode string) string {
+		if safeErrorCodePattern.MatchString(raw) {
+			return raw
+		}
+		if status >= 400 && status <= 599 {
+			return strconv.Itoa(status)
+		}
+		return defaultCode
+	}
+	safeStatus := func(status int) int {
+		if status >= 100 && status <= 599 {
+			return status
+		}
+		return 0
+	}
+	reqID := ""
+	if candidate := sdkerrors.RequestIdOf(err); len(candidate) <= 128 && safeRequestIDPattern.MatchString(candidate) {
+		reqID = candidate
+	}
+
+	switch e := err.(type) {
+	case *sdkerrors.HttpError:
+		if e == nil {
+			return nil
+		}
+		status := safeStatus(e.StatusCode)
+		if msg, ok := safeTransportMessages[e.Code]; ok {
+			return sdkerrors.NewHttpError(e.Code, msg, status, sentinelCause).WithRequestId(reqID)
+		}
+		code := safeCode(e.Code, status, "HttpRequestFailed")
+		return sdkerrors.NewHttpError(code, "HTTP request failed", status, sentinelCause).WithRequestId(reqID)
+	case *sdkerrors.OAuth2Error:
+		if e == nil {
+			return nil
+		}
+		status := safeStatus(e.HTTPStatus)
+		if status == 0 {
+			return e.Sanitized(sentinelCause).WithRequestId(reqID)
+		}
+		code := safeCode(e.OAuthCode, status, "OAuthRequestFailed")
+		if status >= 500 {
+			return sdkerrors.NewServerError(code, "OAuth2 token request failed", status, sentinelCause).WithRequestId(reqID)
+		}
+		return sdkerrors.NewClientError(code, "OAuth2 token request failed", sentinelCause).WithRequestId(reqID)
+	case *sdkerrors.ServerError:
+		if e == nil {
+			return nil
+		}
+		status := safeStatus(e.StatusCode)
+		return sdkerrors.NewServerError(safeCode(e.Code, status, "ServerError"), "Server request failed", status, sentinelCause).WithRequestId(reqID)
+	case *sdkerrors.ClientError:
+		if e == nil {
+			return nil
+		}
+		return sdkerrors.NewClientError(safeCode(e.Code, 0, "ClientError"), "Client request failed", sentinelCause).WithRequestId(reqID)
+	case *sdkerrors.ConfigError:
+		if e == nil {
+			return nil
+		}
+		return sdkerrors.NewConfigError(safeCode(e.Code, 0, "InvalidConfiguration"), "Invalid configuration", sentinelCause).WithRequestId(reqID)
+	case *sdkerrors.ConcurrentOperationError:
+		if e == nil {
+			return nil
+		}
+		return sdkerrors.NewConcurrentOperationError("Concurrent credential refresh failed", sentinelCause).WithRequestId(reqID)
+	case *sdkerrors.CacheError:
+		if e == nil {
+			return nil
+		}
+		return sdkerrors.NewCredentialError(safeCode(e.Code, 0, "CacheRefreshFailed"), "Credential cache refresh failed", sentinelCause).WithRequestId(reqID)
+	case *sdkerrors.CredentialError:
+		if e == nil {
+			return nil
+		}
+		return sdkerrors.NewCredentialError(safeCode(e.Code, 0, "CredentialRequestFailed"), "Credential acquisition failed", sentinelCause).WithRequestId(reqID)
 	default:
 		return nil
 	}
 }
 
 // parseUTCDate accepts RFC3339 (including fractional seconds) and legacy space-separated dates.
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseUTCDate(dateStr string) (time.Time, error) {
 	if dateStr == "" {
 		return time.Time{}, fmt.Errorf("empty expiration date")

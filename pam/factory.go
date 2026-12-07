@@ -55,11 +55,8 @@ func (a *oidcTokenAdapter) GetOidcTokenWithContext(ctx context.Context) (string,
 // 要保留 Core 配置并覆盖端点、实例或有效期，请使用 GetTencentCloudCredentialsProviderWithOptions。
 // 无需 Core 工厂时，请使用 NewIDaaSPamTencentCloudCredentialsProvider。
 //
-// 走核心 SDK 的包级稳定 API（factory.GetIDaaSCredentialProvider /
-// factory.GetDeveloperApiEndpoint / factory.GetIDaaSInstanceId），不依赖已 Deprecated 的
-// GetInstance / CreateCredentialProvider——二者保留为薄壳，后续小版本将移除，适配层须提前
-// 脱钩以免核心 SDK 升级时编译失败。未初始化时 GetIDaaSCredentialProvider 返回 NotInit 错误
-// 并透传（旧写法 GetConfig() 返回 nil 会在此处空指针 panic）。
+// 凭据提供者通过 Core 包级 API 获取，其余设置从工厂配置和代理快照读取。
+// 当前完整配置仍通过 GetInstance().GetConfig() 获取；未初始化时返回 Core 错误。
 func GetTencentCloudCredentialsProvider(roleArn string) (*IDaaSPamTencentCloudCredentialsProvider, error) {
 	return GetTencentCloudCredentialsProviderWithOptions(roleArn)
 }
@@ -102,6 +99,16 @@ func GetTencentCloudCredentialsProviderWithOptions(roleArn string, options ...Cr
 			WithReadTimeout(hc.ReadTimeout),
 			withUnsafeIgnoreSSLCert(hc.UnsafeIgnoreSSLCert),
 		)
+	}
+	// Inherit the frozen Core route when available. Without a snapshot, the
+	// default PAM client resolves its own environment proxy at construction.
+	if proxyCfg := factory.GetProxyConfig(); proxyCfg != nil {
+		if proxyCfg.HttpsProxy != nil {
+			opts = append(opts, WithHttpsProxy(*proxyCfg.HttpsProxy))
+		}
+		if proxyCfg.UseHttpsProxy != nil {
+			opts = append(opts, WithUseHttpsProxy(*proxyCfg.UseHttpsProxy))
+		}
 	}
 
 	// 已知的核心 SDK API 缺口（非本分支可解；值得给核心 SDK 提包级 getter）：

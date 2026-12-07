@@ -2,7 +2,11 @@
 
 [English](README.md)
 
-使用 IDaaS 身份向 PAM 换取腾讯云临时凭证，为腾讯云 API 或 COS 请求签名。本模块支持 Go 1.18 及以上版本，依赖 IDaaS Go Core `v0.1.0-beta.4`。
+使用 IDaaS 身份向 PAM 换取腾讯云临时凭证，为腾讯云 API 或 COS 请求签名。本模块支持 Go 1.18 及以上版本，依赖 IDaaS Go Core `v0.1.1-beta.0`。
+
+[快速开始](#快速开始) · [腾讯云 SDK 接入](#接入腾讯云-sdk) · [配置与刷新](#配置与刷新) · [贡献与测试](CONTRIBUTING.md)
+
+[Core SDK](https://github.com/cloud-idaas/idaas-go-core-sdk)负责身份认证和 IDaaS Access Token 刷新；本适配器调用 PAM 并管理腾讯云 STS 的缓存与刷新。需要 API Key、JWT 或 Token 管理等 PAM 操作时，使用 [PAM Client](https://github.com/cloud-idaas/idaas-go-pam-client-sdk)。
 
 ## 快速开始
 
@@ -51,14 +55,31 @@ func useRole(roleArn string) error {
 | 选项或方法 | 约定 |
 | --- | --- |
 | `NewIDaaSPamTencentCloudCredentialsProvider(options...)` | 指定 PAM 端点、实例和角色。可用 `WithOidcTokenProvider` 传入 OIDC 提供者，或用 `WithCredentialProvider` 传入 Core 凭据提供者。 |
-| `WithConnectTimeout`、`WithReadTimeout` | 单位为毫秒，取值 2000 至 60000。零值使用默认值，分别为 5000 和 10000。便捷工厂继承 Core HTTP 配置。通过 `WithHttpClient` 注入客户端时，由该客户端控制传输设置。 |
+| `WithConnectTimeout`、`WithReadTimeout` | 单位为毫秒，取值 2000 至 60000。零值使用默认值，分别为 5000 和 10000。便捷工厂继承 Core HTTP 配置与冻结的 `factory.GetProxyConfig()` 代理快照（`useHttpsProxy`/`httpsProxy` 或环境变量 `IDAAS_USE_HTTPS_PROXY`/`HTTPS_PROXY`）。通过 `WithHttpClient` 注入客户端时，由该客户端控制传输设置。 |
+| `WithUseHttpsProxy`、`WithHttpsProxy` | 设置 PAM 请求的显式代理开关或地址。`WithHttpsProxy` 非空地址启用代理，空地址直连，后设置的选项覆盖先前设置。未显式配置的独立客户端在构造时解析环境代理。 |
 | `WithUserAgentConfiguration` | 设置直接访问 PAM 时的 User-Agent 元数据。便捷工厂继承 Core 设置。请求头分别标识 Core、适配器及其模块版本。 |
 | `GetCredentialsWithContext(ctx)` | 返回 STS 凭证副本。调用方可通过上下文限制等待共享刷新的时间，已过期的凭证会被拒绝。 |
 | `WithFailureMode` | `enums.FailureModeStrict` 在等待刷新阶段透传失败。`enums.FailureModeLenient` 允许在刷新失败后使用尚未过期的缓存凭证。 |
 | `WithStaleValueBehavior` | 支持既有的 `REFRESH`（默认）、`BLOCK` 和 `ALLOW`。两种策略选项同时传入时，最后设置的一项生效。`BLOCK` 下即使缓存已过期，刷新失败时仍返回刷新错误。 |
 | `Close()` | 应用结束使用后可调用此方法释放提供者资源。 |
 
-PAM 的 `accessCredentialExpiresAt`、STS 的 `expiration` 和 `expiredTime` 中，取已提供字段的最早时间作为刷新及过期依据。已提供的时间非法时会拒绝响应。PAM 返回已过期凭据时，本次刷新以 `ExpiredPamCredential` 失败。在等待刷新阶段，STRICT 返回该错误，LENIENT 可返回仍有效的旧凭据。处理 PAM 错误时，优先通过 `errors.As` 匹配 Core `ClientError` 或 `ServerError`，读取服务端业务码与请求 ID。错误链保留错误码为 `PamApiError` 的 `CredentialError`，兼容已有的 `errors.As` 分支。
+自定义 Core 传输未提供代理快照，且未显式设置 PAM 代理选项时，默认 PAM 客户端在构造时读取环境变量。要让 HTTPS PAM 请求走代理，请在创建凭据提供者前同时设置以下变量。
+
+```sh
+export IDAAS_USE_HTTPS_PROXY=true
+export HTTPS_PROXY=http://proxy.example.com:8080
+```
+
+开关未设置或为 `false` 时，此回退路径使用直连。可用 `WithUseHttpsProxy(false)` 强制直连，用 `WithHttpsProxy` 指定代理，或用 `WithHttpClient` 提供自己的传输。
+
+便捷工厂还会继承 Core 的 `httpConfiguration.unsafeIgnoreSslCert`，无需另设适配器选项。独立构造的提供者默认校验证书，`WithHttpClient` 注入的客户端自行管理证书校验。生产环境保持校验开启。这些设置作用于 PAM 请求，CLS 和 COS 业务传输需单独配置。
+
+PAM 的 `accessCredentialExpiresAt`、STS 的 `expiration` 和 `expiredTime` 中，取已提供字段的最早时间作为刷新及过期依据。已提供的时间非法时会拒绝响应。PAM 返回已过期凭据时，本次刷新以 `ExpiredPamCredential` 失败。在等待刷新阶段，STRICT 返回该错误，LENIENT 可返回仍有效的旧凭据。
+
+排查刷新失败时，可检查错误链中 Core `CredentialError` 的错误码。
+
+- `OidcTokenError` 表示 OIDC 取票失败，底层的 `ClientError` 或 `ServerError` 可能来自令牌端点。
+- `PamApiError` 表示 PAM 服务返回了错误响应。通过 `errors.As` 匹配对应的 Core `ClientError` 或 `ServerError`，读取 PAM 业务码和请求 ID。已有的 `CredentialError` 处理逻辑仍可使用 `PamApiError`。
 
 ## 升级说明
 

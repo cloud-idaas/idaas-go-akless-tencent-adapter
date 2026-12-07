@@ -2,7 +2,11 @@
 
 [简体中文](README_zh.md)
 
-Use an IDaaS identity to obtain temporary Tencent Cloud credentials from PAM and sign Tencent Cloud API or COS requests. This module supports Go 1.18 and later and depends on IDaaS Go Core `v0.1.0-beta.4`.
+Use an IDaaS identity to obtain temporary Tencent Cloud credentials from PAM and sign Tencent Cloud API or COS requests. This module supports Go 1.18 and later and depends on IDaaS Go Core `v0.1.1-beta.0`.
+
+[Quick start](#quick-start) · [Tencent Cloud SDK integration](#use-with-tencent-cloud-sdks) · [Configuration and refresh](#configuration-and-refresh) · [Contributing and tests](CONTRIBUTING.md)
+
+The [Core SDK](https://github.com/cloud-idaas/idaas-go-core-sdk) handles identity authentication and IDaaS Access Token refresh. This adapter calls PAM and manages Tencent Cloud STS caching and refresh. For other PAM operations, including API Keys, JWTs and token management, use [PAM Client](https://github.com/cloud-idaas/idaas-go-pam-client-sdk).
 
 ## Quick start
 
@@ -51,14 +55,38 @@ The Core-backed factory requires HTTPS unless Core was initialized with `allowIn
 | Option or method | Contract |
 | --- | --- |
 | `NewIDaaSPamTencentCloudCredentialsProvider(options...)` | Supply the PAM endpoint, instance ID and role. Pass an OIDC provider with `WithOidcTokenProvider` or a Core credential provider with `WithCredentialProvider`. |
-| `WithConnectTimeout`, `WithReadTimeout` | Timeouts in milliseconds, 2000–60000. Zero selects the default (5000 and 10000). The convenience factory inherits Core HTTP settings. An injected `WithHttpClient` owns its transport settings. |
+| `WithConnectTimeout`, `WithReadTimeout` | Timeouts in milliseconds, 2000–60000. Zero selects the default (5000 and 10000). The convenience factory inherits Core HTTP settings and frozen `factory.GetProxyConfig()` routing (`useHttpsProxy`/`httpsProxy`, or `IDAAS_USE_HTTPS_PROXY`/`HTTPS_PROXY`). An injected `WithHttpClient` owns its transport settings. |
+| `WithUseHttpsProxy`, `WithHttpsProxy` | Set the explicit proxy switch or address for SDK-owned PAM clients. A non-empty `WithHttpsProxy` address enables proxy routing; an empty address selects direct routing. Later options override earlier ones. Without explicit options, standalone clients resolve environment settings at construction. |
 | `WithUserAgentConfiguration` | Configures the User-Agent metadata on direct PAM requests. The convenience factory inherits Core settings. The header identifies Core and this adapter with their independent module versions. |
 | `GetCredentialsWithContext(ctx)` | Returns a copy of the current STS credential. The context bounds the caller's wait for shared refresh. Expired credentials are rejected. |
 | `WithFailureMode` | `enums.FailureModeStrict` propagates refresh failures in the waiting phase. `enums.FailureModeLenient` permits fallback to a still-valid cached credential. |
 | `WithStaleValueBehavior` | Supports the legacy `REFRESH` (default), `BLOCK` and `ALLOW` policies. If both policy options are supplied, the last one takes effect. Under `BLOCK`, a failed refresh returns the refresh error even when the cached credential has expired. |
 | `Close()` | Releases provider resources when the application has finished using them. |
 
-The earliest supplied deadline among PAM `accessCredentialExpiresAt`, STS `expiration` and STS `expiredTime` governs refresh and expiration. Invalid supplied deadlines reject the response. An already-expired PAM response fails the refresh with `ExpiredPamCredential`. In the waiting phase, STRICT returns this error and LENIENT can return the previous credential while it is valid. Match Core `ClientError` or `ServerError` first using `errors.As` to read the PAM service code and request ID. The cause contains a `CredentialError` with code `PamApiError`, preserving existing `errors.As` handlers.
+When a custom Core transport supplies no proxy snapshot and no explicit PAM proxy option is set,
+the default PAM client reads the environment at construction. Set both variables before creating
+the provider to route HTTPS PAM requests through a proxy.
+
+```sh
+export IDAAS_USE_HTTPS_PROXY=true
+export HTTPS_PROXY=http://proxy.example.com:8080
+```
+
+When the switch is unset or `false`, this fallback uses a direct connection. Use
+`WithUseHttpsProxy(false)` to force a direct connection, `WithHttpsProxy` to set a proxy explicitly,
+or `WithHttpClient` to supply your own transport.
+
+The convenience factory also inherits Core's `httpConfiguration.unsafeIgnoreSslCert`; no separate adapter option is required. Standalone providers verify certificates by default. Injected `WithHttpClient` clients control their own TLS verification. Keep verification enabled in production. These settings apply to PAM requests; configure CLS and COS business transports separately.
+
+The earliest supplied deadline among PAM `accessCredentialExpiresAt`, STS `expiration` and STS `expiredTime` governs refresh and expiration. Invalid supplied deadlines reject the response. An already-expired PAM response fails the refresh with `ExpiredPamCredential`. In the waiting phase, STRICT returns this error and LENIENT can return the previous credential while it is valid.
+
+When diagnosing a refresh failure, check the error chain for these Core `CredentialError` codes.
+
+- `OidcTokenError` identifies an OIDC token acquisition failure. An underlying `ClientError` or
+  `ServerError` can come from the token endpoint.
+- `PamApiError` identifies a PAM service error response. Use `errors.As` to match the associated
+  Core `ClientError` or `ServerError` and read the PAM service code and request ID. Existing
+  `CredentialError` handlers can still use `PamApiError`.
 
 ## Migration
 

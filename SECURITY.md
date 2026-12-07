@@ -73,11 +73,14 @@ Out of scope:
 ## Known risk notes
 
 - **Local-development TLS escape hatch.** The Core SDK's `httpConfiguration.unsafeIgnoreSslCert`
-  disables certificate verification. Keep it `false` in production; the adapter refuses to
-  inherit it silently and only uses it when the tenant configuration explicitly sets it.
-- **Timeout bounds.** `connectTimeout` / `readTimeout` are validated against `[2000, 60000] ms`.
-  Values outside the range are rejected rather than silently accepted, so a PAM outage cannot
-  turn into an unbounded stall in the caller's thread.
+  disables certificate verification and is inherited by the convenience factory for PAM
+  requests without a separate adapter option. Keep it `false` in production. Standalone
+  providers verify certificates by default; injected HTTP clients manage their own TLS settings.
+- **Timeout bounds.** Nonzero `connectTimeout` and `readTimeout` values must be within 2000–60000 ms.
+  Zero selects the default. These settings control the SDK-owned PAM client. A client injected
+  with `WithHttpClient` manages its own transport timeouts. Pass a context with a deadline to
+  `GetCredentialsWithContext(ctx)` to bound how long the caller waits for a shared refresh.
+  See [configuration and refresh](README.md#configuration-and-refresh) for defaults.
 - **No credential persistence.** STS credentials live only in the in-process cache; nothing is
   written to disk. Do not add on-disk caching without a security review.
 - **Integration tests are opt-in and never run in CI.** They require a real instance ID, a real
