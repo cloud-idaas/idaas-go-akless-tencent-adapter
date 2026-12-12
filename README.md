@@ -2,7 +2,7 @@
 
 [简体中文](README_zh.md)
 
-Use an IDaaS identity to obtain temporary Tencent Cloud credentials from PAM and sign Tencent Cloud API or COS requests. This module supports Go 1.18 and later and depends on IDaaS Go Core `v0.1.1-beta.0`.
+Use an IDaaS identity to obtain temporary Tencent Cloud credentials from PAM and sign Tencent Cloud API or COS requests. This module supports Go 1.18 and later and depends on IDaaS Go Core `v0.1.2-beta.0`.
 
 [Quick start](#quick-start) · [Tencent Cloud SDK integration](#use-with-tencent-cloud-sdks) · [Configuration and refresh](#configuration-and-refresh) · [Contributing and tests](CONTRIBUTING.md)
 

@@ -21,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Dependency upgrade
 
-- Upgrade the required `idaas-go-core-sdk` version to `v0.1.1-beta.0`.
+- Use published Core `v0.1.2-beta.0` for coordinated credential refresh and bounded retry diagnostics.
+
+- Upgrade the required `idaas-go-core-sdk` version to `v0.1.2-beta.0`.
 
 ## [0.1.1-beta.0] - 2026-12-04
 

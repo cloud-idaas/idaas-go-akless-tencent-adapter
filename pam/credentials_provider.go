@@ -437,14 +437,14 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 	}
 
 	// 3. 执行 HTTP 调用（ExecuteContext 透传 ctx，支持请求级取消与 deadline）。
-	httpResponse, err := p.httpClient.ExecuteContext(ctx, httpRequest)
+	httpResponse, retryMetadata, err := sdkhttp.ExecuteContextWithRetryMetadata(p.httpClient, ctx, httpRequest)
 	if err != nil {
-		return nil, sdkerrors.NewCredentialError(adapterconstants.HttpError, "failed to call PAM API", safeCredentialCause(err))
+		return nil, sdkerrors.WithRetryMetadata(sdkerrors.NewCredentialError(adapterconstants.HttpError, "failed to call PAM API", safeCredentialCause(err)), retryMetadata)
 	}
 
 	// 4. 保留错误分类、业务码与请求 ID，不回显响应体。
 	if !httpResponse.IsSuccess() {
-		return nil, pamAPIError(httpResponse)
+		return nil, sdkerrors.WithRetryMetadata(pamAPIError(httpResponse), retryMetadata)
 	}
 
 	// 5. 解析响应：cloudAccountRoleAccessCredential.tencentCloudStsToken。
@@ -548,7 +548,8 @@ var safeTransportMessages = map[string]string{
 
 // safeCredentialCause retains cancellation semantics and sanitized detached SDK
 // failure classifications without leaking upstream messages, URLs, or credentials.
-func safeCredentialCause(err error) error {
+func safeCredentialCause(err error) (result error) {
+	defer func() { result = sdkerrors.CopyRetryMetadata(result, err) }()
 	causes := collectCredentialCauses(err, nil)
 	var sentinelCause error
 	for _, cause := range causes {

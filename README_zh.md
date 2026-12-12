@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-使用 IDaaS 身份向 PAM 换取腾讯云临时凭证，为腾讯云 API 或 COS 请求签名。本模块支持 Go 1.18 及以上版本，依赖 IDaaS Go Core `v0.1.1-beta.0`。
+使用 IDaaS 身份向 PAM 换取腾讯云临时凭证，为腾讯云 API 或 COS 请求签名。本模块支持 Go 1.18 及以上版本，依赖 IDaaS Go Core `v0.1.2-beta.0`。
 
 [快速开始](#快速开始) · [腾讯云 SDK 接入](#接入腾讯云-sdk) · [配置与刷新](#配置与刷新) · [贡献与测试](CONTRIBUTING.md)
 

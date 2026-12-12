@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 env:
-  GO_STABLE: "1.27.4"
-  GO_VULN_SOURCE: "1.26.11"
+  GO_STABLE: "1.27.5"
+  GO_VULN_SOURCE: "1.26.12"
   GOVULNCHECK_VERSION: "v1.10.0"
 
 jobs:
