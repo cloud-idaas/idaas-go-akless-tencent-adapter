@@ -798,7 +798,7 @@ func TestGetCredentials_Non2xxEndToEnd(t *testing.T) {
 
 	_, err = p.GetCredentials()
 	var serverError *sdkerrors.ServerError
-	if !errors.As(err, &serverError) || serverError.ErrorCode() != adapterconstants.PamApiError || serverError.StatusCode != 500 {
+	if !errors.As(err, &serverError) || serverError.ErrorCode() != "InternalError" || serverError.StatusCode != 500 || !sdkerrors.HasCode(err, adapterconstants.PamApiError) {
 		t.Fatalf("expected server error: %v", err)
 	}
 	if !strings.Contains(err.Error(), "500") {

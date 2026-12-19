@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-使用 IDaaS 身份向 PAM 换取腾讯云临时凭证，为腾讯云 API 或 COS 请求签名。本模块支持 Go 1.18 及以上版本，依赖 IDaaS Go Core `v0.1.2-beta.0`。
+使用 IDaaS 身份向 PAM 换取腾讯云临时凭证，为腾讯云 API 或 COS 请求签名。本模块支持 Go 1.18 及以上版本，依赖 IDaaS Go Core `v0.1.3-beta.0`。
 
 [快速开始](#快速开始) · [腾讯云 SDK 接入](#接入腾讯云-sdk) · [配置与刷新](#配置与刷新) · [贡献与测试](CONTRIBUTING.md)
 
@@ -81,10 +81,23 @@ PAM 的 `accessCredentialExpiresAt`、STS 的 `expiration` 和 `expiredTime` 中
 - `OidcTokenError` 表示 OIDC 取票失败，底层的 `ClientError` 或 `ServerError` 可能来自令牌端点。
 - `PamApiError` 表示 PAM 服务返回了错误响应。通过 `errors.As` 匹配对应的 Core `ClientError` 或 `ServerError`，读取 PAM 业务码和请求 ID。已有的 `CredentialError` 处理逻辑仍可使用 `PamApiError`。
 
+## `v0.1.3-beta.0` 升级说明与 STS 重试
+
+自定义凭据提供者返回的 OAuth 错误即使缺少重试元数据，脱敏后也会保留 4xx 状态。对于无法识别的错误码，HTTP 429 表示限流，HTTP 401 和 403 表示授权拒绝。
+
+将 `github.com/cloud-idaas/idaas-go-core-sdk/errors` 导入为 `coreerrors`。请将依赖 `PamApiError` 等兜底码的分支改为检查 `coreerrors.Classify(err)` 的 `Kind`、`StatusCode`、`ErrorCode` 和 `RequestId`。PAM 保留格式合法的服务端错误码，优先从响应体提取请求 ID，再查 `X-IDaaS-Request-Id` 等响应头。仍可用标准库 `errors.As` 匹配 4xx 的 `ClientError` 和 5xx 的 `ServerError`。POP 返回 HTTP 200、`code=401` 且缺少角色凭据时按 401 处理。
+
+HTTP 500 `InvalidParameter.OverLimit` 或 `RequestLimitExceeded` 允许 STS 短重试。同为 HTTP 500 的 `UnauthorizedOperation` 不会重试，请检查角色权限。可用 `coreerrors.IsThrottling(err)` 区分限流。`coreerrors.IsRetryable(err)` 也包含瞬态错误。
+
+- **冷启动或硬过期**时，只有限流才触发短重试。并发调用共享一轮刷新，首次请求后最多重试 3 次。Equal Jitter 等待依次为 150–300、300–600、550–1100 毫秒，实际等待时间取该退避值、Token 剩余冷却时间和有效 `Retry-After` 中的最大值。2 秒预算限制可安排的退避。延迟唤醒会消耗后续等待额度，已安排的重试仍可在 3500 毫秒软预算和调用期限内发起。
+- **超时预算**从首次请求起计入网络耗时和实际睡眠。若计划等待将使总耗时达到 3500 毫秒软预算，则不再睡眠。发请求前再检查一次，预算耗尽即停止重试。在途请求仍受原有超时约束，跨过预算后返回的有效结果仍可写入。单个调用方等待超时不取消共享刷新。自定义 HTTP 客户端请勿叠加自动重试。
+- **有效期内**续期失败保留有效凭据，本轮不等待重试。预取失败时两种模式均可继续使用有效值。进入 `stale` 后，刷新失败或仍在冷却时仅 `LENIENT` 可回退，`STRICT` 返回错误。两种模式均不交付过期值。
+- **冷却期间**不发请求。从未成功缓存时没有本地冷却。续期或抢救失败时，本地冷却基准依次为 1、2、4、8、10 秒，叠加 0–20% 正抖动。首次硬过期只重置一次本地冷却和计数，限流或 HTTP 503/429 的有效 `Retry-After` 仍生效，最长 60 秒。服务端允许后，首个请求发起抢救，失败后从 1 秒基准重新冷却，成功写入后重置。
+
 ## 升级说明
 
 - `GetOIDCToken() string` 已废弃，返回空字符串。显式注入 OIDC 凭据源时，调用其 `GetOidcTokenWithContext(ctx)` 为当前操作取票并处理错误。
 - 现有 `GetTencentCloudCredentialsProvider(roleArn)`、`GetCredentials()` 和有效期选项均可继续使用。若应用曾以 `CredentialError` 判断构造时缺少必填参数，请改为检查 Core 的 `ConfigError`。
-- 从 Core alpha 升级时，自定义 OIDC 提供者需实现 `GetOidcTokenWithContext(ctx)`，可用 `factory.Init` 或 `InitWithConfig` 完成初始化。
+- 自定义 OIDC 提供者需实现 `GetOidcTokenWithContext(ctx)`，可用 `factory.Init` 或 `InitWithConfig` 完成初始化。
 
 [贡献、测试与发布指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [私下报告安全问题](SECURITY.md) · [Apache License 2.0](LICENSE)

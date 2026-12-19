@@ -93,8 +93,8 @@ func TestAdapterFactoryUserAgent(t *testing.T) {
 			if tokenUA != want {
 				t.Error("Core Token request must retain its configured UA")
 			}
-			if pamUA != want+" idaas-go-akless-tencent-adapter/0.0.0-dev" {
-				t.Error("PAM UA must equal configured Core UA plus the adapter repository and its own version")
+			if pamUA != "idaas-go-akless-tencent-adapter/unknown "+want {
+				t.Errorf("PAM UA must equal adapter primary component plus configured Core UA: got=%q want=%q", pamUA, "idaas-go-akless-tencent-adapter/unknown "+want)
 			}
 			if strings.Count(pamUA, "idaas-go-akless-tencent-adapter/") != 1 || strings.Count(pamUA, "idaas-go-core-sdk/") != 1 {
 				t.Error("each participating SDK must appear exactly once")

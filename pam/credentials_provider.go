@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"regexp"
+
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +21,7 @@ import (
 	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	sdkhttp "github.com/cloud-idaas/idaas-go-core-sdk/http"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
+	"github.com/cloud-idaas/idaas-go-core-sdk/retry"
 	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
 
@@ -311,7 +312,7 @@ func newTencentCloudCredentialsProvider(cfg *credentialsProviderConfig) (*IDaaSP
 		httpClient:       httpClient,
 	}
 
-	p.supplier = cache.NewCachedResultSupplier(p.refreshCredential, staleBehavior)
+	p.supplier = cache.NewCachedResultSupplier(p.refreshCredential, staleBehavior).WithColdStartThrottlingRetry(true).WithSafeBackoffDiagnostics()
 	if cfg.failureMode != nil {
 		p.supplier.WithTokenPolicy(*cfg.failureMode)
 	}
@@ -443,6 +444,10 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 	}
 
 	// 4. 保留错误分类、业务码与请求 ID，不回显响应体。
+	if httpResponse.IsEmbeddedPopUnauthorized(adapterconstants.CloudAccountRoleAccessCredential) {
+		err := sdkerrors.NewClientError("401", "PAM API returned status 401", nil).WithRequestId(httpResponse.RequestId())
+		return nil, sdkerrors.WithRetryMetadata(err, retry.Snapshot(401, nil))
+	}
 	if !httpResponse.IsSuccess() {
 		return nil, sdkerrors.WithRetryMetadata(pamAPIError(httpResponse), retryMetadata)
 	}
@@ -525,11 +530,6 @@ func (p *IDaaSPamTencentCloudCredentialsProvider) refreshCredential(
 func canceledCredentialRequest(cause error) error {
 	return sdkerrors.NewCacheError(sdkconstants.ClientRequestCanceled, "credential request canceled or deadline exceeded", safeCredentialCause(cause))
 }
-
-var (
-	safeErrorCodePattern = regexp.MustCompile(`^(?:[A-Za-z][A-Za-z0-9_.-]{0,127}|[3-5][0-9]{2})$`)
-	safeRequestIDPattern = regexp.MustCompile(`^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|req(?:[_-]|(?:pre|daily|zdaily)_)[A-Za-z0-9_-]+)$`)
-)
 
 var safeTransportMessages = map[string]string{
 	sdkconstants.ConnectTimeOut:     "Connect Timeout",
@@ -616,7 +616,7 @@ func safeClassifiedCredentialCause(causes []error, sentinelCause error) error {
 
 func sanitizeClassifiedSDKError(err error, sentinelCause error) error {
 	safeCode := func(raw string, status int, defaultCode string) string {
-		if safeErrorCodePattern.MatchString(raw) {
+		if sdkerrors.IsBoundedErrorCode(raw) {
 			return raw
 		}
 		if status >= 400 && status <= 599 {
@@ -631,7 +631,7 @@ func sanitizeClassifiedSDKError(err error, sentinelCause error) error {
 		return 0
 	}
 	reqID := ""
-	if candidate := sdkerrors.RequestIdOf(err); len(candidate) <= 128 && safeRequestIDPattern.MatchString(candidate) {
+	if candidate := sdkerrors.RequestIdOf(err); len(candidate) <= 128 && sdkerrors.IsValidRequestId(candidate) {
 		reqID = candidate
 	}
 
@@ -651,7 +651,9 @@ func sanitizeClassifiedSDKError(err error, sentinelCause error) error {
 			return nil
 		}
 		status := safeStatus(e.HTTPStatus)
-		if status == 0 {
+		// OAuth2Error carries the original 4xx status even if the source has
+		// no HTTP scheduling snapshot (for example, a custom provider).
+		if status == 0 || (status >= 400 && status < 500) {
 			return e.Sanitized(sentinelCause).WithRequestId(reqID)
 		}
 		code := safeCode(e.OAuthCode, status, "OAuthRequestFailed")

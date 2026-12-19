@@ -3,7 +3,6 @@ package pam
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	sdkdomain "github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
@@ -13,16 +12,10 @@ import (
 func pamAPIError(response *sdkdomain.HttpResponse) error {
 	code := "PamApiError"
 	var payload sdkdomain.ErrResponse
-	if err := json.Unmarshal(response.Body, &payload); err == nil && payload.GetErrorCode() != "" {
+	if err := json.Unmarshal(response.Body, &payload); err == nil && sdkerrors.IsBoundedErrorCode(payload.GetErrorCode()) {
 		code = payload.GetErrorCode()
 	}
-	requestID := response.RequestId()
-	for name, values := range response.Headers {
-		if strings.EqualFold(name, "X-IDaaS-Request-ID") && len(values) > 0 && values[0] != "" {
-			requestID = values[0]
-			break
-		}
-	}
+	requestID := response.RequestIdMatching(sdkerrors.IsValidRequestId)
 	message := fmt.Sprintf("PAM API returned status %d", response.StatusCode)
 	// Older consumers match all PAM HTTP failures as CredentialError(PamApiError).
 	legacy := sdkerrors.NewCredentialError("PamApiError", "PAM credential request failed", nil).WithRequestId(requestID)

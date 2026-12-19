@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Target version **`v0.1.3-beta.0`**.
+
+### Error handling and migration
+
+- Preserve the OAuth 4xx status during redaction even when a custom provider supplies no retry metadata. This keeps HTTP 429 distinct from HTTP 401 and 403 for otherwise unknown codes.
+
+- Preserve bounded PAM codes and request IDs, including `X-IDaaS-Request-Id`. POP HTTP 200 with `code=401` and no role credentials is a 401 failure. Use `Classify(err)` from the Core `errors` package for retry decisions. Keep `errors.As` for 4xx `ClientError` and 5xx `ServerError`. Avoid relying on the `PamApiError` fallback.
+- Retry throttling only during a shared first acquisition or after hard expiry. HTTP 500 `InvalidParameter.OverLimit` qualifies for short retries. HTTP 500 `UnauthorizedOperation` does not. Existing `CredentialError` handlers can still match the nested `PamApiError`.
+- Allow up to three retries with a 2 s total sleep budget. The 3500 ms soft budget limits starting retries. In-flight requests can finish later. Avoid additional transport retries.
+- Retain valid STS credentials on ordinary renewal failure. From `stale` onward only `LENIENT` allows fallback. A failed first acquisition has no local cooldown. Expiry clears local cooldown once and preserves applicable `Retry-After` limits up to 60 s. A failed rescue restarts at a 1 s base with up to 20% jitter. Expired credentials are never returned.
+
+### User-Agent
+
+- Standardize User-Agent with the initiating SDK first, independent package versions, runtime and OS details, and a 512-byte header budget.
+- Use Core `v0.1.3-beta.0` for the shared User-Agent configuration and header format.
+- Sanitize diagnostic labels and fall back safely for invalid overrides; keep shared Core token requests isolated from downstream components.
+
 ### Added
 
 - Inherit the Core proxy snapshot for PAM requests and add `WithUseHttpsProxy` and
@@ -18,12 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve sanitized proxy, TLS, timeout, and connection errors in credential refresh
   failures, including when the cached credential has expired.
 - Reject PAM endpoints containing control characters or an explicit port of `0`.
-
-### Dependency upgrade
-
-- Use published Core `v0.1.2-beta.0` for coordinated credential refresh and bounded retry diagnostics.
-
-- Upgrade the required `idaas-go-core-sdk` version to `v0.1.2-beta.0`.
 
 ## [0.1.1-beta.0] - 2026-12-04
 

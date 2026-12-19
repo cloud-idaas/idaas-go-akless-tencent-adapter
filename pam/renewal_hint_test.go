@@ -125,3 +125,28 @@ func TestRenewalOptionalTransportErrorHints_GR15(t *testing.T) {
 		t.Fatal("zero sideband erased existing hint")
 	}
 }
+
+func TestOAuthStatusSurvivesSanitizationWithoutSchedulingMetadata(t *testing.T) {
+	for _, status := range []int{100, 200, 302, 399} {
+		original := sdkerrors.NewOAuth2Error(status, "VendorUnknown", "", "", nil)
+		if _, ok := safeCredentialCause(original).(*sdkerrors.ClientError); !ok {
+			t.Fatalf("unexpected change to legacy status %d", status)
+		}
+	}
+	for _, status := range []int{429, 401, 403} {
+		original := sdkerrors.NewOAuth2Error(status, "VendorUnknown", "sensitive text", "raw response", nil).WithRequestId("req_opaque")
+		safe := safeCredentialCause(original)
+		oauth, ok := safe.(*sdkerrors.OAuth2Error)
+		if !ok || oauth == original || oauth.RawBody != "" || oauth.OAuthDescription != "" || oauth.RequestId() != "req_opaque" {
+			t.Fatalf("missing or unsafe diagnostics: %T", safe)
+		}
+		want := sdkerrors.ErrorKindAuthDenied
+		if status == 429 {
+			want = sdkerrors.ErrorKindThrottling
+		}
+		got := sdkerrors.Classify(safe)
+		if got.StatusCode != status || got.Kind != want || got.ErrorCode != "VendorUnknown" || got.IsRetryable != (status == 429) || got.IsThrottling != (status == 429) {
+			t.Fatalf("unexpected classification %+v", got)
+		}
+	}
+}

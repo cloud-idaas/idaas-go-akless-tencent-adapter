@@ -2,7 +2,7 @@
 
 [简体中文](README_zh.md)
 
-Use an IDaaS identity to obtain temporary Tencent Cloud credentials from PAM and sign Tencent Cloud API or COS requests. This module supports Go 1.18 and later and depends on IDaaS Go Core `v0.1.2-beta.0`.
+Use an IDaaS identity to obtain temporary Tencent Cloud credentials from PAM and sign Tencent Cloud API or COS requests. This module supports Go 1.18 and later and depends on IDaaS Go Core `v0.1.3-beta.0`.
 
 [Quick start](#quick-start) · [Tencent Cloud SDK integration](#use-with-tencent-cloud-sdks) · [Configuration and refresh](#configuration-and-refresh) · [Contributing and tests](CONTRIBUTING.md)
 
@@ -88,10 +88,23 @@ When diagnosing a refresh failure, check the error chain for these Core `Credent
   Core `ClientError` or `ServerError` and read the PAM service code and request ID. Existing
   `CredentialError` handlers can still use `PamApiError`.
 
+## Upgrading to `v0.1.3-beta.0` and handling STS retries
+
+OAuth errors from custom providers retain their 4xx status after redaction even without retry metadata. For an unrecognized code, HTTP 429 indicates throttling, while HTTP 401 and 403 indicate authorization denial.
+
+Import `github.com/cloud-idaas/idaas-go-core-sdk/errors` as `coreerrors`. Replace checks for fallback strings such as `PamApiError` with `Kind`, `StatusCode`, `ErrorCode` and `RequestId` from `coreerrors.Classify(err)`. PAM preserves bounded service codes and checks the body for a request ID before headers such as `X-IDaaS-Request-Id`. Standard `errors.As` still matches `ClientError` for 4xx and `ServerError` for 5xx. POP HTTP 200 with `code=401` and no role credentials is a 401 failure.
+
+HTTP 500 `InvalidParameter.OverLimit` or `RequestLimitExceeded` permits short STS retries. HTTP 500 `UnauthorizedOperation` requires reviewing role permissions and fails without retry. Use `coreerrors.IsThrottling(err)` to identify throttling. `coreerrors.IsRetryable(err)` also includes transient failures.
+
+- **First acquisition or hard expiry.** Only throttling triggers short retries. Callers share one refresh with up to three retries. Equal Jitter waits are 150–300, 300–600 and 550–1100 ms. Wait for the longest of the jittered backoff, the remaining token cooldown and any valid `Retry-After`. The 2-second budget limits scheduled backoffs. A late wake-up counts against future waits. The scheduled retry still runs if the 3500 ms budget and caller deadline allow it.
+- **Timeouts.** A 3500 ms soft budget counts network time and actual sleep from the first request. The provider skips a wait that would use up this budget and checks again before sending a retry. In-flight requests keep their original timeouts and can still succeed beyond the budget. One caller timing out does not cancel shared work. Disable additional retries in custom HTTP clients.
+- **Renewal.** An ordinary failure ends the round immediately and preserves the valid credential. Both modes can serve it after failed prefetch. From `stale` onward, only `LENIENT` may fall back after failure or during cooldown. `STRICT` returns an error. Neither mode returns expired credentials.
+- **Cooldown.** No request starts during cooldown. A cache that has never held credentials has no local delay. Renewal and rescue failures use 1, 2, 4, 8, then 10 s plus 0–20% jitter. Hard expiry resets the local delay and count once. A valid `Retry-After` on throttling or HTTP 503/429 still applies for up to 60 s. Once allowed, the first caller starts a rescue refresh. Failure restarts cooldown at a 1 s base. Success clears it.
+
 ## Migration
 
 - `GetOIDCToken() string` is deprecated and returns an empty string. With an explicitly configured OIDC source, call its `GetOidcTokenWithContext(ctx)` for the operation and handle the returned error.
 - Existing `GetTencentCloudCredentialsProvider(roleArn)`, `GetCredentials()` and duration options remain available. Code that treats missing required constructor options as `CredentialError` should check Core `ConfigError`.
-- For migrations from Core alpha, custom OIDC providers must implement `GetOidcTokenWithContext(ctx)`. Use `factory.Init` or `InitWithConfig` for initialization.
+- Custom OIDC providers must implement `GetOidcTokenWithContext(ctx)`. Use `factory.Init` or `InitWithConfig` for initialization.
 
 [Contribution, testing and release guide](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Private security reporting](SECURITY.md) · [Apache License 2.0](LICENSE)

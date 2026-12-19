@@ -65,21 +65,25 @@ func TestAdapterExplicitUserAgentSnapshot(t *testing.T) {
 		t.Fatal("injected transport was not called")
 	}
 	got := capture.request.Headers["User-Agent"]
-	if got != base+" idaas-go-akless-tencent-adapter/0.0.0-dev" || strings.Contains(got, "hostname/") {
-		t.Fatal("explicit or injected path lost UA settings or failed to snapshot them")
+	if got != "idaas-go-akless-tencent-adapter/unknown "+base || strings.Contains(got, "hostname/") {
+		t.Fatalf("explicit or injected path lost UA settings or failed to snapshot them: got=%q base=%q", got, base)
 	}
 }
 
-func TestAdapterRejectsInvalidUserAgentBeforeHTTP(t *testing.T) {
+func TestAdapterSanitizesInvalidUserAgentWithoutBlocking(t *testing.T) {
 	for _, bad := range []string{"bad\r\nHeader:value", "bad\nlabel", strings.Repeat("x", 257), "bad\u00e9"} {
 		h := &config.HttpConfiguration{UserAgentApplicationName: bad}
 		p, err := NewIDaaSPamTencentCloudCredentialsProvider(
 			WithOidcTokenProvider(&userAgentOIDCSource{}), WithDeveloperApiEndpoint("https://pam.example.test"),
 			WithIdaasInstanceId("idaas_ua_test"), WithRoleArn("ua-role"), WithUserAgentConfiguration(h),
 		)
-		if err == nil || p != nil {
-			t.Fatal("invalid UA metadata was accepted")
+		if err != nil || p == nil {
+			t.Fatalf("malformed UA metadata should not block constructor: %v", err)
 		}
+		if len(p.userAgent) > 512 || strings.ContainsAny(p.userAgent, "\r\n") || !strings.HasPrefix(p.userAgent, "idaas-go-akless-tencent-adapter/") {
+			t.Fatalf("unsafe or malformed UA: %q", p.userAgent)
+		}
+		_ = p.supplier.Close()
 	}
 	// A nil configuration deliberately selects Core's default diagnostic policy.
 	p, err := NewIDaaSPamTencentCloudCredentialsProvider(
@@ -90,7 +94,7 @@ func TestAdapterRejectsInvalidUserAgentBeforeHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = p.supplier.Close() })
-	if !strings.Contains(p.userAgent, " idaas-go-akless-tencent-adapter/") {
-		t.Fatal("default UA is missing this adapter's identity")
+	if !strings.HasPrefix(p.userAgent, "idaas-go-akless-tencent-adapter/") || !strings.Contains(p.userAgent, " idaas-go-core-sdk/") {
+		t.Fatalf("default UA missing primary/core identity: %q", p.userAgent)
 	}
 }
